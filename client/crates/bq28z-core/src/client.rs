@@ -354,13 +354,20 @@ impl<T: Transport> Bq28zClient<T> {
         Ok(img)
     }
 
-    pub fn flash_srec<F>(&mut self, image: &SrecImage, exit_to_fw: bool, mut on_progress: F) -> Result<()>
+    pub fn flash_srec<F>(
+        &mut self,
+        image: &SrecImage,
+        exit_to_fw: bool,
+        mut on_progress: F,
+    ) -> Result<()>
     where
         F: FnMut(usize, usize),
     {
         let chunks = self.profile.chunk_srec(image, 256)?;
         if chunks.is_empty() {
-            return Err(Error::InvalidArg("SREC image contains no programmable data".into()));
+            return Err(Error::InvalidArg(
+                "SREC image contains no programmable data".into(),
+            ));
         }
         let has_df = chunks.iter().any(|c| c.region == RomRegionKind::Df);
         let has_if = chunks

@@ -1,6 +1,4 @@
-use bq28z_core::{
-    srec_to_flashstream, Bq28zClient, ProfileRegistry, SerialTransport, SrecImage,
-};
+use bq28z_core::{srec_to_flashstream, Bq28zClient, ProfileRegistry, SerialTransport, SrecImage};
 use clap::{Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::fs;
@@ -8,7 +6,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Parser)]
-#[command(name = "bq28z-cli", version, about = "STM32G0B1 TI fuel-gauge hub & SREC/FlashStream CLI")]
+#[command(
+    name = "bq28z-cli",
+    version,
+    about = "STM32G0B1 TI fuel-gauge hub & SREC/FlashStream CLI"
+)]
 struct Cli {
     #[arg(short, long, global = true)]
     port: Option<String>,
@@ -80,7 +82,10 @@ enum Commands {
 }
 
 fn parse_hex_u32(s: &str) -> Result<u32, String> {
-    let clean = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let clean = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
     u32::from_str_radix(clean, 16).map_err(|_| format!("invalid hex '{}'", s))
 }
 
@@ -121,8 +126,9 @@ fn open_client(cli: &Cli) -> Result<Bq28zClient<SerialTransport>, String> {
 
 fn make_progress(total: u64, msg: &str) -> ProgressBar {
     let pb = ProgressBar::new(total);
-    let style = ProgressStyle::with_template("{msg} [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({eta})")
-        .unwrap_or_else(|_| ProgressStyle::default_bar());
+    let style =
+        ProgressStyle::with_template("{msg} [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({eta})")
+            .unwrap_or_else(|_| ProgressStyle::default_bar());
     pb.set_style(style);
     pb.set_message(msg.to_string());
     pb
@@ -163,14 +169,23 @@ fn run() -> Result<(), String> {
         Commands::Info => {
             let mut client = open_client(&cli)?;
             let info = client.get_info().map_err(|e| e.to_string())?;
-            println!("{}", serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?
+            );
         }
         Commands::Status => {
             let mut client = open_client(&cli)?;
             let st = client.get_ext_status().map_err(|e| e.to_string())?;
-            println!("{}", serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?
+            );
         }
-        Commands::Unlock { unseal, full_access } => {
+        Commands::Unlock {
+            unseal,
+            full_access,
+        } => {
             let mut client = open_client(&cli)?;
             let uk = parse_hex_u32(unseal)?;
             let fk = match full_access {

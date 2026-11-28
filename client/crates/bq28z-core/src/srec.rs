@@ -78,7 +78,11 @@ impl SrecImage {
             if bytes.len() != count + 1 {
                 return Err(Error::SrecParse {
                     line: line_no,
-                    msg: format!("byte count {} mismatches payload {}", count, bytes.len() - 1),
+                    msg: format!(
+                        "byte count {} mismatches payload {}",
+                        count,
+                        bytes.len() - 1
+                    ),
                 });
             }
             let expected_csum = srec_checksum(bytes[0], &bytes[1..bytes.len() - 1]);
@@ -102,7 +106,10 @@ impl SrecImage {
                 }
                 "S1" => {
                     if body.len() < 2 {
-                        return Err(Error::SrecParse { line: line_no, msg: "short S1".into() });
+                        return Err(Error::SrecParse {
+                            line: line_no,
+                            msg: "short S1".into(),
+                        });
                     }
                     let addr = u16::from_be_bytes([body[0], body[1]]) as u32;
                     for (i, &b) in body[2..].iter().enumerate() {
@@ -111,16 +118,23 @@ impl SrecImage {
                 }
                 "S2" => {
                     if body.len() < 3 {
-                        return Err(Error::SrecParse { line: line_no, msg: "short S2".into() });
+                        return Err(Error::SrecParse {
+                            line: line_no,
+                            msg: "short S2".into(),
+                        });
                     }
-                    let addr = ((body[0] as u32) << 16) | ((body[1] as u32) << 8) | (body[2] as u32);
+                    let addr =
+                        ((body[0] as u32) << 16) | ((body[1] as u32) << 8) | (body[2] as u32);
                     for (i, &b) in body[3..].iter().enumerate() {
                         img.memory.insert(addr + i as u32, b);
                     }
                 }
                 "S3" => {
                     if body.len() < 4 {
-                        return Err(Error::SrecParse { line: line_no, msg: "short S3".into() });
+                        return Err(Error::SrecParse {
+                            line: line_no,
+                            msg: "short S3".into(),
+                        });
                     }
                     let addr = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
                     for (i, &b) in body[4..].iter().enumerate() {
@@ -130,7 +144,8 @@ impl SrecImage {
                 "S5" | "S6" => {}
                 "S7" => {
                     if body.len() == 4 {
-                        img.entry_point = Some(u32::from_be_bytes([body[0], body[1], body[2], body[3]]));
+                        img.entry_point =
+                            Some(u32::from_be_bytes([body[0], body[1], body[2], body[3]]));
                     }
                 }
                 "S8" => {

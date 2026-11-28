@@ -8,15 +8,18 @@ fn build_synthetic_srec() -> SrecImage {
     img.header = Some("synthetic.bq28z610.v017".into());
     img.entry_point = Some(0x100000);
     for i in 0..256u32 {
-        img.memory.insert(0x004000 + i, (i.wrapping_mul(7) ^ 0x33) as u8);
+        img.memory
+            .insert(0x004000 + i, (i.wrapping_mul(7) ^ 0x33) as u8);
     }
     for i in 0..512u32 {
-        img.memory.insert(0x100000 + i, (i.wrapping_mul(13) ^ 0xA5) as u8);
+        img.memory
+            .insert(0x100000 + i, (i.wrapping_mul(13) ^ 0xA5) as u8);
     }
     img.memory.insert(0x140000, 0xAF);
     img.memory.insert(0x140001, 0x5A);
     for i in 2..64u32 {
-        img.memory.insert(0x140000 + i, (i as u8).wrapping_add(0x20));
+        img.memory
+            .insert(0x140000 + i, (i as u8).wrapping_add(0x20));
     }
     img
 }

@@ -138,7 +138,10 @@ struct RawDfParam {
 }
 
 fn parse_hex_u32(s: &str) -> Result<u32> {
-    let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let stripped = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
     u32::from_str_radix(stripped, 16)
         .map_err(|_| Error::Profile(format!("invalid hex literal '{}'", s)))
 }
@@ -198,7 +201,8 @@ impl ProfileRegistry {
                 if_region: RegionDesc {
                     start: parse_hex_u32(&p.rom.regions.if_region.start)?,
                     size: p.rom.regions.if_region.size,
-                    rom_base_offset: parse_hex_u32(&p.rom.regions.if_region.rom_base_offset)? as u16,
+                    rom_base_offset: parse_hex_u32(&p.rom.regions.if_region.rom_base_offset)?
+                        as u16,
                 },
                 ifib: RegionDesc {
                     start: parse_hex_u32(&p.rom.regions.ifib.start)?,
@@ -254,7 +258,10 @@ impl ChipProfile {
         let mut chunks = Vec::new();
         for reg in image.regions() {
             let kind = self.classify_addr(reg.start).ok_or_else(|| {
-                Error::Profile(format!("address 0x{:06X} outside profile regions", reg.start))
+                Error::Profile(format!(
+                    "address 0x{:06X} outside profile regions",
+                    reg.start
+                ))
             })?;
             let rdesc = self.region_desc(kind);
             if reg.end >= rdesc.start + rdesc.size {

@@ -84,13 +84,19 @@ pub fn read_frame<T: Transport>(transport: &mut T) -> Result<Frame> {
     let mut hdr = [0u8; 5];
     transport.read_exact(&mut hdr)?;
     if hdr[0] != PROTO_VER {
-        return Err(Error::Protocol(format!("unsupported protocol version {}", hdr[0])));
+        return Err(Error::Protocol(format!(
+            "unsupported protocol version {}",
+            hdr[0]
+        )));
     }
     let cmd = hdr[1];
     let seq = hdr[2];
     let len = u16::from_le_bytes([hdr[3], hdr[4]]) as usize;
     if len > PROTO_MAX_PAYLOAD {
-        return Err(Error::Protocol(format!("frame payload {} exceeds max", len)));
+        return Err(Error::Protocol(format!(
+            "frame payload {} exceeds max",
+            len
+        )));
     }
     let mut body_and_crc = vec![0u8; len + 2];
     transport.read_exact(&mut body_and_crc)?;
