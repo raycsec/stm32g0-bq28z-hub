@@ -1,0 +1,17 @@
+[package]
+name = "bq28z-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI utility for STM32G0B1 bq28z610 v0.17 hub and multi-gauge SREC/FlashStream tooling"
+
+[[bin]]
+name = "bq28z-cli"
+path = "src/main.rs"
+
+[dependencies]
+bq28z-core = { path = "../bq28z-core", features = ["serial"] }
+clap = { version = "4.5", features = ["derive"] }
+indicatif = "0.17"
+serialport = "4.3"
+serde_json = "1.0"

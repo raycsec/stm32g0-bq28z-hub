@@ -1,0 +1,132 @@
+{
+  "schema_version": "1.0.0",
+  "default_profile": "bq28z610_v0_17",
+  "profiles": [
+    {
+      "id": "bq28z610_v0_17",
+      "name": "TI bq28z610 Firmware v0.17",
+      "base_hardware": "bq9002",
+      "device_type": "0x2610",
+      "fw_version": "0x0017",
+      "fw_build": 22,
+      "bus": {
+        "normal_addr_7bit": "0x55",
+        "rom_addr_7bit": "0x0B",
+        "recommended_khz": 100,
+        "timeout_ms": 500
+      },
+      "mac": {
+        "cmd_reg": "0x3E",
+        "data_reg": "0x40",
+        "checksum_reg": "0x60",
+        "length_reg": "0x61",
+        "seal_cmd": "0x0040",
+        "seal_cmd_fallback": "0x0030",
+        "reset_cmd": "0x0041",
+        "enter_rom_cmd": "0x0F00",
+        "enter_rom_legacy_cmd": "0x0033",
+        "op_status_sec_shift": 8
+      },
+      "timing_ms": {
+        "unseal_inter_word_max": 4000,
+        "unseal_fail_cooldown": 4500,
+        "df_commit_delay": 100,
+        "rom_enter_delay": 1000,
+        "rom_exit_delay": 1000,
+        "rom_page_erase_delay": 250,
+        "rom_df_mass_erase_delay": 400,
+        "rom_if_mass_erase_delay": 250,
+        "rom_df_row_write_delay": 3,
+        "rom_if_row_write_delay": 2,
+        "rom_ifib_row_write_delay": 100,
+        "rom_verify_delay": 50
+      },
+      "rom": {
+        "row_size": 32,
+        "unlock_key": "0x83DE",
+        "valid_fw_magic": "0x5AAF",
+        "regions": {
+          "df": { "start": "0x004000", "size": 8192, "rom_base_offset": "0x4000" },
+          "if": { "start": "0x100000", "size": 57344, "rom_base_offset": "0x0000" },
+          "ifib": { "start": "0x140000", "size": 512, "rom_base_offset": "0x0000" }
+        }
+      },
+      "df_params": {
+        "cycle_count": { "id": 0, "addr": "0x4240", "size": 2, "signed": false },
+        "qmax_cell1": { "id": 1, "addr": "0x4206", "size": 2, "signed": true },
+        "qmax_cell2": { "id": 2, "addr": "0x4208", "size": 2, "signed": true },
+        "qmax_pack": { "id": 3, "addr": "0x420A", "size": 2, "signed": true },
+        "design_capacity_mah": { "id": 4, "addr": "0x462A", "size": 2, "signed": true },
+        "design_capacity_cwh": { "id": 5, "addr": "0x462C", "size": 2, "signed": true },
+        "design_voltage_mv": { "id": 6, "addr": "0x462E", "size": 2, "signed": true },
+        "chg_voltage_std_mv": { "id": 7, "addr": "0x466E", "size": 2, "signed": true },
+        "chg_current_std_low_ma": { "id": 8, "addr": "0x4670", "size": 2, "signed": true },
+        "chg_current_std_med_ma": { "id": 9, "addr": "0x4672", "size": 2, "signed": true },
+        "chg_current_std_high_ma": { "id": 10, "addr": "0x4674", "size": 2, "signed": true },
+        "update_status": { "id": 11, "addr": "0x420E", "size": 1, "signed": false },
+        "fet_options": { "id": 12, "addr": "0x4600", "size": 1, "signed": false },
+        "i2c_config": { "id": 13, "addr": "0x4602", "size": 1, "signed": false },
+        "da_config": { "id": 14, "addr": "0x469B", "size": 1, "signed": false },
+        "enabled_prot_a": { "id": 15, "addr": "0x46AF", "size": 1, "signed": false },
+        "enabled_prot_b": { "id": 16, "addr": "0x46B0", "size": 1, "signed": false },
+        "enabled_prot_c": { "id": 17, "addr": "0x46B1", "size": 1, "signed": false },
+        "enabled_prot_d": { "id": 18, "addr": "0x46B2", "size": 1, "signed": false },
+        "enabled_pf_a": { "id": 19, "addr": "0x46FC", "size": 1, "signed": false },
+        "enabled_pf_b": { "id": 20, "addr": "0x46FD", "size": 1, "signed": false },
+        "enabled_pf_c": { "id": 21, "addr": "0x46FE", "size": 1, "signed": false },
+        "serial_number": { "id": 22, "addr": "0x4069", "size": 2, "signed": false }
+      }
+    },
+    {
+      "id": "bq28z620_generic",
+      "name": "TI bq28z620 (Extensible Template Profile)",
+      "base_hardware": "bq9002",
+      "device_type": "0x2620",
+      "fw_version": "0x0000",
+      "fw_build": 0,
+      "bus": {
+        "normal_addr_7bit": "0x55",
+        "rom_addr_7bit": "0x0B",
+        "recommended_khz": 100,
+        "timeout_ms": 500
+      },
+      "mac": {
+        "cmd_reg": "0x3E",
+        "data_reg": "0x40",
+        "checksum_reg": "0x60",
+        "length_reg": "0x61",
+        "seal_cmd": "0x0030",
+        "seal_cmd_fallback": "0x0040",
+        "reset_cmd": "0x0041",
+        "enter_rom_cmd": "0x0F00",
+        "enter_rom_legacy_cmd": "0x0033",
+        "op_status_sec_shift": 13
+      },
+      "timing_ms": {
+        "unseal_inter_word_max": 4000,
+        "unseal_fail_cooldown": 4500,
+        "df_commit_delay": 100,
+        "rom_enter_delay": 1000,
+        "rom_exit_delay": 1000,
+        "rom_page_erase_delay": 250,
+        "rom_df_mass_erase_delay": 400,
+        "rom_if_mass_erase_delay": 250,
+        "rom_df_row_write_delay": 3,
+        "rom_if_row_write_delay": 2,
+        "rom_ifib_row_write_delay": 100,
+        "rom_verify_delay": 50
+      },
+      "rom": {
+        "row_size": 32,
+        "unlock_key": "0x83DE",
+        "valid_fw_magic": "0x5AAF",
+        "regions": {
+          "df": { "start": "0x004000", "size": 8192, "rom_base_offset": "0x4000" },
+          "if": { "start": "0x100000", "size": 57344, "rom_base_offset": "0x0000" },
+          "ifib": { "start": "0x140000", "size": 512, "rom_base_offset": "0x0000" }
+        }
+      },
+      "df_params": {}
+    }
+  ]
+}

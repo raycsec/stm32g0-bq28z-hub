@@ -1,0 +1,34 @@
+# C / CMake / STM32
+build/
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.elf
+*.bin
+*.hex
+*.map
+*.lst
+.cache/
+
+# Rust / Cargo
+client/target/
+**/*.rs.bk
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+
+# Proprietary vendor files (never commit)
+*.bqz
+*.jar
+*.dll
+*.bq.fs
+*.df.fs
+*.gm.fs
+*.srec

@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  c99-and-rust-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build C99 Libraries and Simulator
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+
+      - name: Run C99 Unit Tests (CTest)
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Run Python Binary Wire E2E Verification
+        run: python3 tests/e2e_wire_test.py --sim build/tests/c/bq28z_host_sim
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust Format & Clippy
+        working-directory: client
+        run: |
+          cargo fmt --check
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Rust Unit & Dual-End C↔Rust E2E Tests
+        working-directory: client
+        env:
+          BQ28Z_HOST_SIM_BIN: ${{ github.workspace }}/build/tests/c/bq28z_host_sim
+        run: cargo test --workspace

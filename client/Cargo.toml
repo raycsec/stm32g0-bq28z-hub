@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bq28z-core",
+    "crates/bq28z-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/example/stm32g0-bq28z-hub"

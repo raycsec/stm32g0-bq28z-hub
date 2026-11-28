@@ -1,0 +1,391 @@
+use crate::error::{Error, Result};
+use crate::profile::{ChipProfile, ProfileRegistry, RomRegionKind};
+use crate::protocol::{encode_frame, read_frame, Command, PROTO_RESP_MASK};
+use crate::srec::SrecImage;
+use crate::transport::Transport;
+use serde::Serialize;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PingResponse {
+    pub proto_ver: u8,
+    pub device_type: u16,
+    pub fw_version: u16,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StdInfo {
+    pub at_rate_ma: i16,
+    pub at_rate_tte_min: u16,
+    pub temp_01k: u16,
+    pub voltage_mv: u16,
+    pub battery_status: u16,
+    pub current_ma: i16,
+    pub remaining_cap_mah: u16,
+    pub full_charge_cap_mah: u16,
+    pub charging_current_ma: u16,
+    pub charging_voltage_mv: u16,
+    pub avg_tte_min: u16,
+    pub avg_ttf_min: u16,
+    pub standby_current_ma: i16,
+    pub standby_tte_min: u16,
+    pub max_load_current_ma: i16,
+    pub max_load_tte_min: u16,
+    pub avg_power_10mw: i16,
+    pub btp_discharge_set_mah: u16,
+    pub btp_charge_set_mah: u16,
+    pub cycle_count: u16,
+    pub rsoc_pct: u16,
+    pub soh_pct: u16,
+    pub design_cap_mah: u16,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExtStatus {
+    pub device_type: u16,
+    pub fw_version: u16,
+    pub fw_build: u16,
+    pub hw_version: u16,
+    pub chem_id: u16,
+    pub safety_alert: u32,
+    pub safety_status: u32,
+    pub pf_alert: u32,
+    pub pf_status: u32,
+    pub operation_status: u32,
+    pub charging_status: u32,
+    pub gauging_status: u32,
+    pub manufacturing_status: u16,
+    pub sec_state: u8,
+    pub cell1_mv: u16,
+    pub cell2_mv: u16,
+    pub bat_mv: u16,
+    pub pack_mv: u16,
+    pub cell1_ma: i16,
+    pub cell2_ma: i16,
+    pub power_10mw: i16,
+    pub avg_power_10mw: i16,
+    pub int_temp_01k: u16,
+    pub ts1_temp_01k: u16,
+    pub cell_temp_01k: u16,
+    pub fet_temp_01k: u16,
+    pub qmax_cell1_mah: u16,
+    pub qmax_cell2_mah: u16,
+    pub dod0_cell1: u16,
+    pub dod0_cell2: u16,
+    pub state_time_s: u32,
+    pub serial_number: u16,
+    pub manufacturer_name: String,
+    pub device_name: String,
+}
+
+pub struct Bq28zClient<T: Transport> {
+    transport: T,
+    profile: ChipProfile,
+    seq: u8,
+    max_retries: usize,
+}
+
+fn rd_u16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+fn rd_i16(b: &[u8], off: usize) -> i16 {
+    i16::from_le_bytes([b[off], b[off + 1]])
+}
+
+fn rd_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+fn rd_cstr(b: &[u8]) -> String {
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..end]).trim_end().to_string()
+}
+
+impl<T: Transport> Bq28zClient<T> {
+    pub fn new(transport: T, profile: ChipProfile) -> Self {
+        Self {
+            transport,
+            profile,
+            seq: 0,
+            max_retries: 2,
+        }
+    }
+
+    pub fn with_default_profile(transport: T) -> Result<Self> {
+        let reg = ProfileRegistry::builtin()?;
+        let prof = reg.default_profile()?.clone();
+        Ok(Self::new(transport, prof))
+    }
+
+    pub fn profile(&self) -> &ChipProfile {
+        &self.profile
+    }
+
+    fn exchange(&mut self, cmd: Command, req_payload: &[u8]) -> Result<Vec<u8>> {
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        let frame_bytes = encode_frame(cmd as u8, seq, req_payload)?;
+        let expected_resp_cmd = (cmd as u8) | PROTO_RESP_MASK;
+
+        let mut last_err = Error::Timeout;
+        for _ in 0..=self.max_retries {
+            self.transport.write_all(&frame_bytes)?;
+            match read_frame(&mut self.transport) {
+                Ok(resp) => {
+                    if resp.seq != seq {
+                        return Err(Error::SeqMismatch {
+                            expected: seq,
+                            actual: resp.seq,
+                        });
+                    }
+                    if resp.cmd != expected_resp_cmd {
+                        return Err(Error::Protocol(format!(
+                            "unexpected response cmd 0x{:02X} (expected 0x{:02X})",
+                            resp.cmd, expected_resp_cmd
+                        )));
+                    }
+                    if resp.payload.len() < 2 {
+                        return Err(Error::Protocol("response missing status header".into()));
+                    }
+                    let status = rd_i16(&resp.payload, 0);
+                    Error::from_device_status(status)?;
+                    return Ok(resp.payload[2..].to_vec());
+                }
+                Err(e @ Error::CrcMismatch { .. }) | Err(e @ Error::Timeout) => {
+                    last_err = e;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err)
+    }
+
+    pub fn ping(&mut self) -> Result<PingResponse> {
+        let d = self.exchange(Command::Ping, &[])?;
+        if d.len() < 5 {
+            return Err(Error::Protocol("short PING response".into()));
+        }
+        Ok(PingResponse {
+            proto_ver: d[0],
+            device_type: rd_u16(&d, 1),
+            fw_version: rd_u16(&d, 3),
+        })
+    }
+
+    pub fn get_info(&mut self) -> Result<StdInfo> {
+        let d = self.exchange(Command::GetInfo, &[])?;
+        if d.len() < 46 {
+            return Err(Error::Protocol("short GET_INFO response".into()));
+        }
+        Ok(StdInfo {
+            at_rate_ma: rd_i16(&d, 0),
+            at_rate_tte_min: rd_u16(&d, 2),
+            temp_01k: rd_u16(&d, 4),
+            voltage_mv: rd_u16(&d, 6),
+            battery_status: rd_u16(&d, 8),
+            current_ma: rd_i16(&d, 10),
+            remaining_cap_mah: rd_u16(&d, 12),
+            full_charge_cap_mah: rd_u16(&d, 14),
+            charging_current_ma: rd_u16(&d, 16),
+            charging_voltage_mv: rd_u16(&d, 18),
+            avg_tte_min: rd_u16(&d, 20),
+            avg_ttf_min: rd_u16(&d, 22),
+            standby_current_ma: rd_i16(&d, 24),
+            standby_tte_min: rd_u16(&d, 26),
+            max_load_current_ma: rd_i16(&d, 28),
+            max_load_tte_min: rd_u16(&d, 30),
+            avg_power_10mw: rd_i16(&d, 32),
+            btp_discharge_set_mah: rd_u16(&d, 34),
+            btp_charge_set_mah: rd_u16(&d, 36),
+            cycle_count: rd_u16(&d, 38),
+            rsoc_pct: rd_u16(&d, 40),
+            soh_pct: rd_u16(&d, 42),
+            design_cap_mah: rd_u16(&d, 44),
+        })
+    }
+
+    pub fn get_ext_status(&mut self) -> Result<ExtStatus> {
+        let d = self.exchange(Command::GetExtStatus, &[])?;
+        if d.len() < 127 {
+            return Err(Error::Protocol(format!(
+                "short GET_EXT_STATUS response: {} bytes",
+                d.len()
+            )));
+        }
+        Ok(ExtStatus {
+            device_type: rd_u16(&d, 0),
+            fw_version: rd_u16(&d, 2),
+            fw_build: rd_u16(&d, 4),
+            hw_version: rd_u16(&d, 6),
+            chem_id: rd_u16(&d, 8),
+            safety_alert: rd_u32(&d, 10),
+            safety_status: rd_u32(&d, 14),
+            pf_alert: rd_u32(&d, 18),
+            pf_status: rd_u32(&d, 22),
+            operation_status: rd_u32(&d, 26),
+            charging_status: rd_u32(&d, 30),
+            gauging_status: rd_u32(&d, 34),
+            manufacturing_status: rd_u16(&d, 38),
+            sec_state: d[40],
+            cell1_mv: rd_u16(&d, 41),
+            cell2_mv: rd_u16(&d, 43),
+            bat_mv: rd_u16(&d, 45),
+            pack_mv: rd_u16(&d, 47),
+            cell1_ma: rd_i16(&d, 49),
+            cell2_ma: rd_i16(&d, 51),
+            power_10mw: rd_i16(&d, 53),
+            avg_power_10mw: rd_i16(&d, 55),
+            int_temp_01k: rd_u16(&d, 57),
+            ts1_temp_01k: rd_u16(&d, 59),
+            cell_temp_01k: rd_u16(&d, 61),
+            fet_temp_01k: rd_u16(&d, 63),
+            qmax_cell1_mah: rd_u16(&d, 65),
+            qmax_cell2_mah: rd_u16(&d, 67),
+            dod0_cell1: rd_u16(&d, 69),
+            dod0_cell2: rd_u16(&d, 71),
+            state_time_s: rd_u32(&d, 73),
+            serial_number: rd_u16(&d, 77),
+            manufacturer_name: rd_cstr(&d[79..103]),
+            device_name: rd_cstr(&d[103..127]),
+        })
+    }
+
+    pub fn unlock(&mut self, unseal_key: u32, full_access_key: Option<u32>) -> Result<u8> {
+        let mut req = Vec::with_capacity(9);
+        req.extend_from_slice(&unseal_key.to_le_bytes());
+        req.extend_from_slice(&full_access_key.unwrap_or(0).to_le_bytes());
+        req.push(if full_access_key.is_some() { 3 } else { 1 });
+        let d = self.exchange(Command::Unlock, &req)?;
+        Ok(*d.first().unwrap_or(&0))
+    }
+
+    pub fn seal(&mut self) -> Result<()> {
+        self.exchange(Command::Seal, &[])?;
+        Ok(())
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        self.exchange(Command::Reset, &[])?;
+        Ok(())
+    }
+
+    pub fn read_df(&mut self, addr: u16, len: u16) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(len as usize);
+        let mut off = 0u16;
+        while off < len {
+            let chunk = (len - off).min(256);
+            let mut req = Vec::with_capacity(4);
+            req.extend_from_slice(&addr.wrapping_add(off).to_le_bytes());
+            req.extend_from_slice(&chunk.to_le_bytes());
+            let d = self.exchange(Command::ReadDf, &req)?;
+            out.extend_from_slice(&d);
+            off += chunk;
+        }
+        Ok(out)
+    }
+
+    pub fn write_df(&mut self, addr: u16, data: &[u8]) -> Result<()> {
+        let mut off = 0usize;
+        while off < data.len() {
+            let chunk = (data.len() - off).min(256);
+            let mut req = Vec::with_capacity(2 + chunk);
+            req.extend_from_slice(&(addr + off as u16).to_le_bytes());
+            req.extend_from_slice(&data[off..off + chunk]);
+            self.exchange(Command::WriteDf, &req)?;
+            off += chunk;
+        }
+        Ok(())
+    }
+
+    pub fn set_param(&mut self, param_name: &str, value: i32) -> Result<()> {
+        let spec = self
+            .profile
+            .df_params
+            .get(param_name)
+            .ok_or_else(|| Error::InvalidArg(format!("unknown DF param '{}'", param_name)))?;
+        let mut req = Vec::with_capacity(5);
+        req.push(spec.id);
+        req.extend_from_slice(&value.to_le_bytes());
+        self.exchange(Command::SetParam, &req)?;
+        Ok(())
+    }
+
+    pub fn bus_recover(&mut self, attempt_rom_exit: bool) -> Result<bool> {
+        let d = self.exchange(Command::BusRecover, &[u8::from(attempt_rom_exit)])?;
+        Ok(d.first().copied().unwrap_or(0) != 0)
+    }
+
+    pub fn dump_srec<F>(&mut self, mut on_progress: F) -> Result<SrecImage>
+    where
+        F: FnMut(usize, usize),
+    {
+        let regions = [RomRegionKind::Df, RomRegionKind::If, RomRegionKind::Ifib];
+        let total: usize = regions
+            .iter()
+            .map(|&r| self.profile.region_desc(r).size as usize)
+            .sum();
+        let mut done = 0usize;
+        let mut img = SrecImage::new();
+        img.header = Some(format!("dump.{}", self.profile.id));
+        img.entry_point = Some(self.profile.if_region.start);
+
+        for kind in regions {
+            let rdesc = self.profile.region_desc(kind).clone();
+            let mut off = 0u32;
+            while off < rdesc.size {
+                let chunk = (rdesc.size - off).min(256) as u16;
+                let mut req = Vec::with_capacity(7);
+                req.push(kind as u8);
+                req.extend_from_slice(&off.to_le_bytes());
+                req.extend_from_slice(&chunk.to_le_bytes());
+                let resp = self.exchange(Command::RomDump, &req)?;
+                if resp.len() < 5 {
+                    return Err(Error::Protocol("short ROM_DUMP response".into()));
+                }
+                let addr = rd_u32(&resp, 1);
+                for (i, &b) in resp[5..].iter().enumerate() {
+                    img.memory.insert(addr + i as u32, b);
+                }
+                off += chunk as u32;
+                done += chunk as usize;
+                on_progress(done, total);
+            }
+        }
+        Ok(img)
+    }
+
+    pub fn flash_srec<F>(&mut self, image: &SrecImage, exit_to_fw: bool, mut on_progress: F) -> Result<()>
+    where
+        F: FnMut(usize, usize),
+    {
+        let chunks = self.profile.chunk_srec(image, 256)?;
+        if chunks.is_empty() {
+            return Err(Error::InvalidArg("SREC image contains no programmable data".into()));
+        }
+        let has_df = chunks.iter().any(|c| c.region == RomRegionKind::Df);
+        let has_if = chunks
+            .iter()
+            .any(|c| c.region == RomRegionKind::If || c.region == RomRegionKind::Ifib);
+        let erase_flags = (u8::from(has_df)) | (u8::from(has_if) << 1);
+        self.exchange(Command::RomFlashBegin, &[erase_flags])?;
+
+        let total: usize = chunks.iter().map(|c| c.data.len()).sum();
+        let mut done = 0usize;
+
+        for chunk in &chunks {
+            let mut req = Vec::with_capacity(5 + chunk.data.len());
+            req.push(chunk.region as u8);
+            req.extend_from_slice(&chunk.addr.to_le_bytes());
+            req.extend_from_slice(&chunk.data);
+            if let Err(e) = self.exchange(Command::RomFlashData, &req) {
+                let _ = self.exchange(Command::RomAbort, &[]);
+                return Err(e);
+            }
+            done += chunk.data.len();
+            on_progress(done, total);
+        }
+
+        self.exchange(Command::RomFlashEnd, &[u8::from(exit_to_fw)])?;
+        Ok(())
+    }
+}
