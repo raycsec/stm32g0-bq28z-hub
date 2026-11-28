@@ -91,7 +91,7 @@ fn parse_hex_u32(s: &str) -> Result<u32, String> {
 
 fn parse_hex_bytes(s: &str) -> Result<Vec<u8>, String> {
     let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    if clean.len() % 2 != 0 {
+    if !clean.len().is_multiple_of(2) {
         return Err("hex string must have even length".into());
     }
     let mut out = Vec::with_capacity(clean.len() / 2);

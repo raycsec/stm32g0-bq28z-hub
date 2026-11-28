@@ -18,7 +18,7 @@ pub struct SrecImage {
 }
 
 fn parse_hex_bytes(s: &str, line_no: usize) -> Result<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err(Error::SrecParse {
             line: line_no,
             msg: "odd number of hex digits".into(),
@@ -40,7 +40,7 @@ fn srec_checksum(count: u8, payload_without_csum: &[u8]) -> u8 {
     for &b in payload_without_csum {
         sum = sum.wrapping_add(b as u32);
     }
-    (!sum as u8) & 0xFF
+    !sum as u8
 }
 
 impl SrecImage {

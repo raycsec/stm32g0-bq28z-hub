@@ -103,7 +103,7 @@ impl SerialTransport {
         let port = serialport::new(port_name, baud_rate)
             .timeout(timeout)
             .open()
-            .map_err(|e| Error::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
+            .map_err(|e| Error::Io(std::io::Error::other(e)))?;
         Ok(Self { port })
     }
 }
@@ -129,6 +129,6 @@ impl Transport for SerialTransport {
     fn set_timeout(&mut self, timeout: Duration) -> Result<()> {
         self.port
             .set_timeout(timeout)
-            .map_err(|e| Error::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))
+            .map_err(|e| Error::Io(std::io::Error::other(e)))
     }
 }
