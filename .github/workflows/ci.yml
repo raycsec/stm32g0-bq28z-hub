@@ -22,6 +22,9 @@ jobs:
       - name: Run Python Binary Wire E2E Verification
         run: python3 tests/e2e_wire_test.py --sim build/tests/c/bq28z_host_sim
 
+      - name: Install Linux system deps for serialport (libudev)
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
+
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
