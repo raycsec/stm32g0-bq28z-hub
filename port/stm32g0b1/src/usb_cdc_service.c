@@ -26,10 +26,65 @@ void usb_cdc_service_init(usb_cdc_service_t *svc, bq28z_ctx_t *gauge,
     if (!svc) { return; }
     memset(svc, 0, sizeof(*svc));
     svc->gauge = gauge;
+    if (gauge) {
+        svc->slots[0] = gauge;
+        svc->slot_count = 1u;
+        svc->active_slot = 0u;
+    }
     svc->tx_fn = tx_fn;
     svc->tx_ctx = tx_ctx;
     bq28z_proto_async_init(&svc->async_dispatch);
     bq28z_proto_parser_init(&svc->parser);
+}
+
+bq28z_status_t usb_cdc_service_add_slot(usb_cdc_service_t *svc, bq28z_ctx_t *gauge,
+                                        uint8_t *slot_id_out) {
+    uint8_t id;
+    if (!svc || !gauge) { return BQ28Z_ERR_INVALID_ARG; }
+    for (uint8_t i = 0u; i < svc->slot_count && i < (uint8_t)BQ28Z_HUB_MAX_SLOTS; ++i) {
+        if (svc->slots[i] == gauge) {
+            if (slot_id_out) { *slot_id_out = i; }
+            return BQ28Z_OK;
+        }
+    }
+    if (svc->slot_count >= (uint8_t)BQ28Z_HUB_MAX_SLOTS) { return BQ28Z_ERR_OUT_OF_RANGE; }
+    id = svc->slot_count++;
+    svc->slots[id] = gauge;
+    if (!svc->gauge) {
+        svc->gauge = gauge;
+        svc->active_slot = id;
+    }
+    if (slot_id_out) { *slot_id_out = id; }
+    return BQ28Z_OK;
+}
+
+bq28z_status_t usb_cdc_service_select_slot(usb_cdc_service_t *svc, uint8_t slot_id) {
+    if (!svc) { return BQ28Z_ERR_INVALID_ARG; }
+    if (slot_id >= svc->slot_count || !svc->slots[slot_id]) { return BQ28Z_ERR_OUT_OF_RANGE; }
+    if (svc->async_dispatch.active != 0u) { return BQ28Z_ERR_BUSY; }
+    svc->active_slot = slot_id;
+    svc->gauge = svc->slots[slot_id];
+    return BQ28Z_OK;
+}
+
+uint8_t usb_cdc_service_active_slot(const usb_cdc_service_t *svc) {
+    return svc ? svc->active_slot : 0u;
+}
+
+uint8_t usb_cdc_service_slot_count(const usb_cdc_service_t *svc) {
+    return svc ? svc->slot_count : 0u;
+}
+
+static void step_background_slots(usb_cdc_service_t *svc, bool skip_active) {
+    uint8_t limit = (svc->slot_count <= (uint8_t)BQ28Z_HUB_MAX_SLOTS)
+                        ? svc->slot_count
+                        : (uint8_t)BQ28Z_HUB_MAX_SLOTS;
+    for (uint8_t i = 0u; i < limit; ++i) {
+        if (skip_active && i == svc->active_slot) { continue; }
+        if (svc->slots[i]) {
+            (void)bq28z_task_step(svc->slots[i]);
+        }
+    }
 }
 
 void usb_cdc_service_bind_session(usb_cdc_service_t *svc, bq28z_proto_session_t *session) {
@@ -89,11 +144,11 @@ static void submit_tx_frame(usb_cdc_service_t *svc, size_t tx_len) {
 void usb_cdc_service_poll(usb_cdc_service_t *svc) {
     if (!svc || !svc->gauge || !svc->tx_fn) { return; }
 
+    /* Advance all non-dispatched battery slots concurrently on every superloop tick */
+    step_background_slots(svc, svc->async_dispatch.active != 0u);
+
     /* Do not touch tx_buf while zero-copy USB IN endpoint transfer is still in flight */
     if (svc->use_tx_cplt_gate && svc->tx_in_flight != 0u) {
-        if (svc->async_dispatch.active == 0u) {
-            (void)bq28z_task_step(svc->gauge);
-        }
         return;
     }
 
@@ -129,8 +184,6 @@ void usb_cdc_service_poll(usb_cdc_service_t *svc) {
         return;
     }
 
-    (void)bq28z_task_step(svc->gauge);
-
     {
         uint16_t head = svc->rx_head;
         uint16_t tail = svc->rx_tail;
@@ -146,9 +199,29 @@ void usb_cdc_service_poll(usb_cdc_service_t *svc) {
                 bq28z_status_t dst;
                 CDC_MEM_BARRIER();
                 svc->rx_tail = tail;
-                dst = bq28z_proto_dispatch_start(
-                    svc->gauge, svc->session, &svc->async_dispatch, &svc->rx_frame,
-                    svc->tx_buf, sizeof(svc->tx_buf), &tx_len);
+                if (dispatched_cmd == (uint8_t)BQ28Z_CMD_SELECT_SLOT) {
+                    uint8_t pay[4];
+                    bq28z_status_t sst = BQ28Z_OK;
+                    if (svc->session && !svc->session->active) {
+                        sst = BQ28Z_ERR_NO_SESSION;
+                    } else if (svc->rx_frame.len > 1u) {
+                        sst = BQ28Z_ERR_INVALID_ARG;
+                    } else if (svc->rx_frame.len == 1u) {
+                        sst = usb_cdc_service_select_slot(svc, svc->rx_frame.payload[0]);
+                    }
+                    pay[0] = (uint8_t)((uint16_t)(int16_t)sst & 0xFFu);
+                    pay[1] = (uint8_t)(((uint16_t)(int16_t)sst >> 8u) & 0xFFu);
+                    pay[2] = svc->active_slot;
+                    pay[3] = svc->slot_count;
+                    tx_len = bq28z_proto_encode(
+                        (uint8_t)(dispatched_cmd | BQ28Z_PROTO_RESP_MASK),
+                        svc->rx_frame.seq, pay, 4u, svc->tx_buf, sizeof(svc->tx_buf));
+                    dst = BQ28Z_OK;
+                } else {
+                    dst = bq28z_proto_dispatch_start(
+                        svc->gauge, svc->session, &svc->async_dispatch, &svc->rx_frame,
+                        svc->tx_buf, sizeof(svc->tx_buf), &tx_len);
+                }
                 if (dispatched_cmd == (uint8_t)BQ28Z_CMD_UNLOCK) {
                     cdc_secure_zero(svc->rx_frame.payload, sizeof(svc->rx_frame.payload));
                     cdc_secure_zero(svc->parser.raw, sizeof(svc->parser.raw));

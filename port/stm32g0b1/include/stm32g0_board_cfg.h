@@ -115,7 +115,14 @@
 #define STM32G0_VDD_MAX_MV               3600u
 #define STM32G0_VBAT_MIN_MV              5400u
 
-/* Static USB CDC ring buffer capacities (power of 2) */
-#define USB_CDC_RX_RING_SIZE             1024u
+/* Static USB CDC ring buffer capacity (power of 2, >= 512 recommended; 512 B saves 512 B RAM) */
+#ifndef USB_CDC_RX_RING_SIZE
+#define USB_CDC_RX_RING_SIZE             512u
+#endif
+
+/* Maximum concurrent battery slots multiplexed over one USB CDC hub service */
+#ifndef BQ28Z_HUB_MAX_SLOTS
+#define BQ28Z_HUB_MAX_SLOTS              4u
+#endif
 
 #endif

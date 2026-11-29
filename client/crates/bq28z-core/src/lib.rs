@@ -8,7 +8,7 @@ pub mod protocol;
 pub mod srec;
 pub mod transport;
 
-pub use client::{Bq28zClient, ExtStatus, HandshakeResponse, PingResponse, StdInfo};
+pub use client::{Bq28zClient, ExtStatus, HandshakeResponse, PingResponse, SlotStatus, StdInfo};
 pub use error::{Error, Result};
 #[cfg(feature = "flashstream")]
 pub use flashstream::{parse_flashstream, srec_to_flashstream, FlashStreamOp};

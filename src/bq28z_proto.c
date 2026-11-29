@@ -556,6 +556,23 @@ size_t bq28z_proto_dispatch_session(bq28z_ctx_t *ctx, bq28z_proto_session_t *ses
             break;
 #endif
 
+        case BQ28Z_CMD_SELECT_SLOT:
+            if (req->len > 1u) {
+                st = BQ28Z_ERR_INVALID_ARG;
+            } else if (req->len == 1u && req->payload[0] != 0u) {
+                st = BQ28Z_ERR_OUT_OF_RANGE;
+            } else if (max_pay < 4u) {
+                st = BQ28Z_ERR_OUT_OF_RANGE;
+            } else {
+                st = BQ28Z_OK;
+            }
+            if (max_pay >= 4u) {
+                pay[2] = 0u; /* active_slot */
+                pay[3] = 1u; /* slot_count (single-slot standalone dispatch) */
+                pay_len = 4u;
+            }
+            break;
+
         case BQ28Z_CMD_BUS_RECOVER: {
             bool in_rom = false;
 #if BQ28Z_ENABLE_ROM_DUMP || BQ28Z_ENABLE_ROM_FLASH

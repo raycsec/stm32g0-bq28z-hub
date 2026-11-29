@@ -18,6 +18,12 @@ pub struct PingResponse {
     pub fw_version: u16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SlotStatus {
+    pub active_slot: u8,
+    pub slot_count: u8,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HandshakeResponse {
     pub compiled_caps: u32,
@@ -238,6 +244,21 @@ impl<T: Transport> Bq28zClient<T> {
         self.exchange(Command::Disconnect, &[])?;
         self.max_payload = PROTO_MAX_PAYLOAD;
         Ok(())
+    }
+
+    pub fn select_slot(&mut self, slot_id: Option<u8>) -> Result<SlotStatus> {
+        let req = match slot_id {
+            Some(id) => vec![id],
+            None => Vec::new(),
+        };
+        let d = self.exchange(Command::SelectSlot, &req)?;
+        if d.len() < 2 {
+            return Err(Error::Protocol("short SELECT_SLOT response".into()));
+        }
+        Ok(SlotStatus {
+            active_slot: d[0],
+            slot_count: d[1],
+        })
     }
 
     pub fn get_info(&mut self) -> Result<StdInfo> {

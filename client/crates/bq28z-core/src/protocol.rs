@@ -28,6 +28,7 @@ pub enum Command {
     BusRecover = 0x0F,
     Handshake = 0x10,
     Disconnect = 0x11,
+    SelectSlot = 0x12,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

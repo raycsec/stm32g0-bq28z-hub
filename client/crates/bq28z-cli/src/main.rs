@@ -27,6 +27,9 @@ struct Cli {
     #[arg(short = 'y', long, global = true, default_value_t = false)]
     yes: bool,
 
+    #[arg(long, global = true)]
+    slot: Option<u8>,
+
     #[command(subcommand)]
     cmd: Commands,
 }
@@ -34,6 +37,10 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     Ports,
+    Slot {
+        #[arg(long)]
+        select: Option<u8>,
+    },
     Info,
     Status,
     Unlock {
@@ -149,7 +156,10 @@ fn require_yes(cli: &Cli, op: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn open_client(cli: &Cli) -> Result<Bq28zClient<SerialTransport>, String> {
+fn open_client_inner(
+    cli: &Cli,
+    apply_global_slot: bool,
+) -> Result<Bq28zClient<SerialTransport>, String> {
     let port = cli
         .port
         .as_deref()
@@ -159,7 +169,19 @@ fn open_client(cli: &Cli) -> Result<Bq28zClient<SerialTransport>, String> {
         .map_err(|e| e.to_string())?;
     let mut client = Bq28zClient::new(transport, profile);
     client.handshake(0xFF, 320).map_err(|e| e.to_string())?;
+    if apply_global_slot {
+        if let Some(slot_id) = cli.slot {
+            if let Err(e) = client.select_slot(Some(slot_id)) {
+                let _ = client.disconnect();
+                return Err(e.to_string());
+            }
+        }
+    }
     Ok(client)
+}
+
+fn open_client(cli: &Cli) -> Result<Bq28zClient<SerialTransport>, String> {
+    open_client_inner(cli, true)
 }
 
 fn make_progress(total: u64, msg: &str) -> ProgressBar {
@@ -203,6 +225,25 @@ fn run() -> Result<(), String> {
             let fs_out = srec_to_flashstream(&img, &profile).map_err(|e| e.to_string())?;
             fs::write(output, fs_out).map_err(|e| e.to_string())?;
             println!("Wrote FlashStream to {}", output.display());
+        }
+        Commands::Slot { select } => {
+            if let (Some(g), Some(s)) = (cli.slot, *select) {
+                if g != s {
+                    return Err(format!(
+                        "conflicting --slot {} and --select {} values",
+                        g, s
+                    ));
+                }
+            }
+            let target = select.or(cli.slot);
+            let mut client = open_client_inner(&cli, false)?;
+            let res = client.select_slot(target).map_err(|e| e.to_string());
+            let _ = client.disconnect();
+            let st = res?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?
+            );
         }
         Commands::Info => {
             let mut client = open_client(&cli)?;

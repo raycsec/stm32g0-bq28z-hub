@@ -19,7 +19,8 @@ Non-blocking ISO C99 library (`libbq28z`), STM32G0B1 port (`port/stm32g0b1`), an
 | ROM Mode (`0x0B`) raw flash streaming dump | `BQ28Z_ENABLE_ROM_DUMP` | `FULL_ACCESS` | Callback streaming across DF/IF/IFIB |
 | ROM Mode (`0x0B`) erase, row write & `.srec` flash | `BQ28Z_ENABLE_ROM_FLASH` | `FULL_ACCESS` | Two-phase `0x5AAF` IFIB commit + `power_is_safe()` |
 | STM32G0B1 Hardware I2C (DMA) / Software Bit-Bang I2C | `BQ28Z_ENABLE_I2C_HW` / `BQ28Z_ENABLE_I2C_SW` | N/A | 100 kHz, Clock Stretching, 9-clock bus recovery |
-| USB CDC binary wire protocol & STM32G0B1 HW CRC | `BQ28Z_ENABLE_USB_PROTO` / `BQ28Z_USE_HW_CRC` | N/A | `SOF \| VER \| CMD \| SEQ \| LEN \| PAYLOAD \| CRC16` |
+| USB CDC binary wire protocol, multi-slot hub & HW CRC | `BQ28Z_ENABLE_USB_PROTO` / `BQ28Z_USE_HW_CRC` | N/A | `SOF \| VER \| CMD \| SEQ \| LEN \| PAYLOAD \| CRC16`; up to `BQ28Z_HUB_MAX_SLOTS` concurrent batteries (`0x12 SELECT_SLOT`) |
+| Multi-battery I2C multiplexer (`bq28z_i2c_mux.h`) | Always available (header-only) | N/A | Zero-global TCA9548A/PCA9548A 2..8-slot adapter with channel caching |
 
 ## Directory Layout
 
@@ -60,10 +61,10 @@ Compile-time `#error` checks:
 - `defined(BQ28Z_PORT_STM32G0B1) && !BQ28Z_ENABLE_I2C_HW && !BQ28Z_ENABLE_I2C_SW` fails compilation.
 - `BQ28Z_PROVIDE_I2C_IRQ_HANDLERS && !BQ28Z_PROVIDE_I2C_MSP` fails compilation.
 
-Measured object footprint (`gcc 12.2.0`, `-std=c99 -Os -ffunction-sections -fdata-sections`, `.bss = 0 B` in all profiles):
-- Minimal Read-Only (`INFO=1` only): `.text = 5,770 B`, `sizeof(bq28z_ctx_t) = 232 B` (64-bit) / ~148 B (32-bit M0+).
-- Telemetry + Unlock + DF R/W (no ROM/USB): `.text = 12,713 B`, `sizeof(bq28z_ctx_t) = 240 B`.
-- Full Features + USB CDC + SW I2C: `.text = 22,818 B`, `sizeof(bq28z_ctx_t) = 248 B`.
+Measured object footprint (`gcc 12.2.0`, `-std=c99 -Os -ffunction-sections -fdata-sections`, pure ELF `.text` sections, `.bss = 0 B` in all profiles):
+- Minimal Read-Only (`INFO=1` only): `.text = 5,153 B`, `sizeof(bq28z_ctx_t) = 232 B` (64-bit) / ~148 B (32-bit M0+).
+- Telemetry + Unlock + DF R/W (no ROM/USB): `.text = 11,175 B`, `sizeof(bq28z_ctx_t) = 240 B`.
+- Full Features + Multi-Slot USB CDC + SW I2C: `.text = 23,758 B`, `sizeof(bq28z_ctx_t) = 248 B`, `sizeof(usb_cdc_service_t) = 1,928 B` (`512 B` RX ring).
 
 ## Integration
 
@@ -132,6 +133,9 @@ for (;;) {
 ### Rust CLI Commands (`bq28z-cli`)
 ```bash
 bq28z-cli ports
+bq28z-cli -p /dev/ttyACM0 slot                     # query active slot & total slots
+bq28z-cli -p /dev/ttyACM0 slot --select 1          # switch hub to battery slot 1
+bq28z-cli -p /dev/ttyACM0 --slot 2 info            # target slot 2 for any command
 bq28z-cli -p /dev/ttyACM0 info
 bq28z-cli -p /dev/ttyACM0 status
 bq28z-cli -p /dev/ttyACM0 unlock --unseal 0x12345678 --full-access 0x9ABCDEF0
@@ -145,6 +149,14 @@ bq28z-cli analyze-srec -i firmware.srec
 bq28z-cli srec-to-fs --profile bq28z610_v0_17 -i firmware.srec -o firmware.bq.fs
 ```
 > Destructive or state-mutating CLI commands (`reset`, `write-df`, `set-param`, `flash-srec`) require explicit `-y` / `--yes` confirmation.
+
+### Multi-Battery Concurrency & RAM Footprint Optimization
+- **Core Driver (`bq28z_ctx_t`)**: Zero global mutable state — instantiate `N` independent `bq28z_ctx_t` objects and register them via `usb_cdc_service_add_slot(&cdc_svc, &slot_n, &id)`. `usb_cdc_service_poll()` steps all non-dispatched slots concurrently on every superloop tick while multiplexing host USB commands via `BQ28Z_CMD_SELECT_SLOT` (`0x12`, up to `BQ28Z_HUB_MAX_SLOTS`, default `4`).
+- **Physical I2C Topologies** (`bq28z610` has fixed `0x55`/`0x0B` addresses):
+  1. **Single I2C2 + TCA9548A/PCA9548A Mux (2..8 batteries)**: Bind `include/bq28z/bq28z_i2c_mux.h` (`bq28z_i2c_mux_t` + `bq28z_i2c_mux_slot_t`) to share one hardware I2C bus with automatic channel caching and error-triggered cache invalidation.
+  2. **Dual Hardware I2C (`I2C1` + `I2C2`)**: Set `BQ28Z_PROVIDE_I2C_MSP=0` and `BQ28Z_PROVIDE_I2C_IRQ_HANDLERS=0`, let CubeMX generate `hi2c1`/`hi2c2`, and bind each to its own `bq28z_hw_i2c_stm32g0_t`.
+  3. **Hybrid HW I2C + SW Bit-Bang I2C**: Pair `bq28z_hw_i2c_stm32g0_t` with one or more `bq28z_sw_i2c_t` instances.
+- **RAM Optimization**: `USB_CDC_RX_RING_SIZE` defaults to `512` bytes (saving 512 B SRAM over 1024 B while still holding a full max-length ROM frame) and `usb_cdc_service_t` fields are ordered by descending alignment to eliminate struct padding.
 
 ### Adding a New Chip Profile
 - C99: Define `static const bq28z_chip_profile_t my_chip = { ... };`, register into a caller-owned `bq28z_profile_registry_t` via `bq28z_profile_register(&reg, &my_chip)`, and look up with `bq28z_profile_find(&reg, device_type, fw_version)`.

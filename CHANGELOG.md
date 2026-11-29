@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.2.3] - 2026-11-29
+
+### Added
+- Multi-battery hub: `usb_cdc_service_add_slot()` / `usb_cdc_service_select_slot()` plus `BQ28Z_HUB_MAX_SLOTS` (default 4); `usb_cdc_service_poll()` now steps every non-dispatched slot on each superloop tick.
+- `BQ28Z_CMD_SELECT_SLOT` (`0x12`) on the wire protocol, with `bq28z-cli slot [--select N]` and a global `--slot N` argument that pre-selects a slot before any command.
+- Header-only I2C multiplexer adapter `include/bq28z/bq28z_i2c_mux.h` for TCA9548A/PCA9548A (2..8 fixed-address `bq28z610`/`620` slots on one bus) with channel caching and error-triggered cache invalidation.
+
+### Changed
+- `USB_CDC_RX_RING_SIZE` is overridable and now defaults to 512 B (saves 512 B SRAM, still holds one max-length ROM frame); `usb_cdc_service_t` fields are reordered by descending alignment to remove padding.
+- Rust `Bq28zClient::select_slot()` returns a typed `SlotStatus { active_slot, slot_count }`; `SELECT_SLOT` is treated as non-idempotent so it is never silently retried.
+
+### Fixed
+- `BQ28Z_USE_HW_CRC` now honours `-DBQ28Z_USE_HW_CRC=OFF` on STM32G0B1 targets. The previous generator expression only defined the macro when ON, so `bq28z_config.h` fell back to its `STM32G0B1xx` default of 1 and the hardware CRC path was silently kept.
+- Restored the v0.2.1 and v0.2.2 CHANGELOG entries that were missing from this source snapshot, and regenerated `client/Cargo.lock` plus `examples/rust_sdk_usage/Cargo.lock`.
+
 ## [0.2.2] - 2026-11-29
 
 ### Added
@@ -13,16 +28,11 @@
 - Default I2C2 DMA moved to `DMA1_Channel6` / `DMA1_Channel7` with the shared `DMA1_Ch4_7_...` IRQ so channels 1-5 stay available for UCPD.
 - `tx_pending_len` is now `volatile`, and the USB reset versus `tx_in_flight` race is handled explicitly in `usb_cdc_service_poll()`.
 
-### Fixed
-- Restored the v0.2.1 CHANGELOG entries that were missing from this source snapshot.
-- Regenerated `client/Cargo.lock` and `examples/rust_sdk_usage/Cargo.lock`; `cargo fmt --all --check`, `clippy -D warnings` and the workspace tests are clean.
-
 ## [0.2.1] - 2026-11-29
 
 ### Fixed
 - Hardened public entry points: `bq28z_df_read_start` / `bq28z_df_write_start` / `bq28z_rom_dump_start` now reject an uninitialised context through `bq28z_ctx_is_valid()`, and `bq28z_init()` additionally validates `normal_addr7`, `rom_addr7` and a 5-bit-safe `op_status_sec_shift`.
 - `cargo fmt` clean across the workspace and both `Cargo.lock` files committed for reproducible builds; `repository` metadata wired into `bq28z-core`, `bq28z-cli` and the Rust SDK example.
-
 
 ## [0.2.0] - 2026-11-29
 

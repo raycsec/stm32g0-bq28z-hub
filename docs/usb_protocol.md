@@ -38,3 +38,4 @@ All multi-byte integer fields are **little-endian**.
 | `0x0F` | `BUS_RECOVER` | `attempt_rom_exit:u8` | `in_rom:u8` |
 | `0x10` | `HANDSHAKE` | `wanted_caps:u32, max_payload:u16` (optional) | `compiled_caps:u32, active_caps:u32, negotiated_max_payload:u16, arena_claimed:u16` |
 | `0x11` | `DISCONNECT` | *(empty)* | *(empty)* |
+| `0x12` | `SELECT_SLOT` | `slot_id:u8` *(optional; omit to query active slot & count)* | `active_slot:u8, slot_count:u8` |

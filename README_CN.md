@@ -19,7 +19,8 @@
 | ROM 模式（`0x0B`）原始 Flash 流式提取 | `BQ28Z_ENABLE_ROM_DUMP` | `FULL_ACCESS` | DF/IF/IFIB 回调流式读取 |
 | ROM 模式（`0x0B`）擦除、行写入与 `.srec` 烧录 | `BQ28Z_ENABLE_ROM_FLASH` | `FULL_ACCESS` | `0x5AAF` IFIB 两阶段提交 + `power_is_safe()` |
 | STM32G0B1 硬件 I2C（DMA）/ 软件模拟 I2C | `BQ28Z_ENABLE_I2C_HW` / `BQ28Z_ENABLE_I2C_SW` | N/A | 100 kHz、时钟延展、9 脉冲总线恢复 |
-| USB CDC 二进制线协议与 STM32G0B1 硬件 CRC | `BQ28Z_ENABLE_USB_PROTO` / `BQ28Z_USE_HW_CRC` | N/A | `SOF \| VER \| CMD \| SEQ \| LEN \| PAYLOAD \| CRC16` |
+| USB CDC 二进制线协议、多槽枢纽与硬件 CRC | `BQ28Z_ENABLE_USB_PROTO` / `BQ28Z_USE_HW_CRC` | N/A | `SOF \| VER \| CMD \| SEQ \| LEN \| PAYLOAD \| CRC16`；支持 `BQ28Z_HUB_MAX_SLOTS` 路电池并发与 `0x12 SELECT_SLOT` |
+| 多电池 I2C 多路复用器（`bq28z_i2c_mux.h`） | 默认可用（纯头文件） | N/A | 零全局状态 TCA9548A/PCA9548A 2..8 路通道缓存适配器 |
 
 ## 目录结构
 
@@ -60,10 +61,10 @@
 - `defined(BQ28Z_PORT_STM32G0B1) && !BQ28Z_ENABLE_I2C_HW && !BQ28Z_ENABLE_I2C_SW` 触发编译错误。
 - `BQ28Z_PROVIDE_I2C_IRQ_HANDLERS && !BQ28Z_PROVIDE_I2C_MSP` 触发编译错误。
 
-实测目标文件体积（`gcc 12.2.0`，`-std=c99 -Os -ffunction-sections -fdata-sections`，3 档配置 `.bss` 均为 `0 B`）：
-- 极简只读（仅 `INFO=1`）：`.text = 5,770 B`，`sizeof(bq28z_ctx_t) = 232 B`（64 位）/ 约 148 B（32 位 M0+）。
-- 遥测 + 解锁 + DF 读写（不含 ROM/USB）：`.text = 12,713 B`，`sizeof(bq28z_ctx_t) = 240 B`。
-- 全功能 + USB CDC + SW I2C：`.text = 22,818 B`，`sizeof(bq28z_ctx_t) = 248 B`。
+实测目标文件体积（`gcc 12.2.0`，`-std=c99 -Os -ffunction-sections -fdata-sections`，纯 ELF `.text` 节合计，3 档配置 `.bss` 均为 `0 B`）：
+- 极简只读（仅 `INFO=1`）：`.text = 5,153 B`，`sizeof(bq28z_ctx_t) = 232 B`（64 位）/ 约 148 B（32 位 M0+）。
+- 遥测 + 解锁 + DF 读写（不含 ROM/USB）：`.text = 11,175 B`，`sizeof(bq28z_ctx_t) = 240 B`。
+- 全功能 + 多槽 USB CDC + SW I2C：`.text = 23,758 B`，`sizeof(bq28z_ctx_t) = 248 B`，`sizeof(usb_cdc_service_t) = 1,928 B`（`512 B` 接收环形缓冲）。
 
 ## 集成步骤
 
@@ -132,6 +133,9 @@ for (;;) {
 ### Rust CLI 命令（`bq28z-cli`）
 ```bash
 bq28z-cli ports
+bq28z-cli -p /dev/ttyACM0 slot                     # 查询当前激活槽位与总槽位数
+bq28z-cli -p /dev/ttyACM0 slot --select 1          # 切换枢纽到 1 号电池槽位
+bq28z-cli -p /dev/ttyACM0 --slot 2 info            # 任意命令指定目标电池槽位
 bq28z-cli -p /dev/ttyACM0 info
 bq28z-cli -p /dev/ttyACM0 status
 bq28z-cli -p /dev/ttyACM0 unlock --unseal 0x12345678 --full-access 0x9ABCDEF0
@@ -145,6 +149,14 @@ bq28z-cli analyze-srec -i firmware.srec
 bq28z-cli srec-to-fs --profile bq28z610_v0_17 -i firmware.srec -o firmware.bq.fs
 ```
 > 高危写与复位命令（`reset`、`write-df`、`set-param`、`flash-srec`）必须显式传入 `-y` / `--yes` 确认标志。
+
+### 多电池并发控制与 RAM 占用优化
+- **核心驱动层（`bq28z_ctx_t`）**：全库零全局可变状态，可实例化任意 `N` 个独立的 `bq28z_ctx_t`，通过 `usb_cdc_service_add_slot(&cdc_svc, &slot_n, &id)` 注册到单个 USB CDC 枢纽（上限 `BQ28Z_HUB_MAX_SLOTS`，默认 `4`）。`usb_cdc_service_poll()` 每次主循环自动推进所有后台槽位的非阻塞状态机，并通过 `BQ28Z_CMD_SELECT_SLOT`（`0x12`）切换上位机当前操作的电池槽位。
+- **物理 I2C 拓扑方案**（`bq28z610` 地址固定为 `0x55` / ROM `0x0B`）：
+  1. **单路 I2C2 + TCA9548A/PCA9548A 开关芯片（2..8 颗电池）**：直接使用纯头文件适配器 `include/bq28z/bq28z_i2c_mux.h`（`bq28z_i2c_mux_t` + `bq28z_i2c_mux_slot_t`），自动缓存当前激活通道，遇到总线异常或恢复时自动失效重选。
+  2. **双路硬件 I2C（`I2C1` + `I2C2`）**：设置 `BQ28Z_PROVIDE_I2C_MSP=0` 与 `BQ28Z_PROVIDE_I2C_IRQ_HANDLERS=0`，由 CubeMX 分别生成 `hi2c1`/`hi2c2` 并绑定各自独立的 `bq28z_hw_i2c_stm32g0_t`。
+  3. **硬件 I2C + 软件模拟 I2C 混搭**：将 `bq28z_hw_i2c_stm32g0_t` 与一个或多个 `bq28z_sw_i2c_t` 组合使用。
+- **RAM 占用优化**：`USB_CDC_RX_RING_SIZE` 默认收敛至 `512` 字节（比 1024 B 节省 512 B SRAM，仍完整容纳单帧最大 ROM 报文），并按成员对齐降序重排 `usb_cdc_service_t` 消除结构体填充空洞。
 
 ### 添加新芯片配置表
 - C99：定义 `static const bq28z_chip_profile_t my_chip = { ... };`，通过调用方持有的 `bq28z_profile_registry_t` 调用 `bq28z_profile_register(&reg, &my_chip)` 并用 `bq28z_profile_find(&reg, device_type, fw_version)` 查找。

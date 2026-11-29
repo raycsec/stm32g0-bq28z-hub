@@ -32,7 +32,8 @@ typedef enum {
     BQ28Z_CMD_ROM_ABORT       = 0x0Eu,
     BQ28Z_CMD_BUS_RECOVER     = 0x0Fu,
     BQ28Z_CMD_HANDSHAKE       = 0x10u,
-    BQ28Z_CMD_DISCONNECT      = 0x11u
+    BQ28Z_CMD_DISCONNECT      = 0x11u,
+    BQ28Z_CMD_SELECT_SLOT     = 0x12u
 } bq28z_proto_cmd_t;
 
 typedef struct {
