@@ -1,104 +1,180 @@
 # stm32g0-bq28z-hub
 
+面向 TI `bq28z610` 固件 `v0.17`（Build 22）的非阻塞 ISO C99 库（`libbq28z`）、STM32G0B1 移植层（`port/stm32g0b1`）与 Rust 上位机库/CLI（`bq28z-core` / `bq28z-cli`），通过 I2C 与 USB CDC 通信。
+
+[![CI](https://github.com/raycsec/stm32g0-bq28z-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/raycsec/stm32g0-bq28z-hub/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 [English](README.md) | [简体中文](README_CN.md)
 
-[![CI](https://github.com/example/stm32g0-bq28z-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/example/stm32g0-bq28z-hub/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![C99](https://img.shields.io/badge/Embedded-ISO%20C99-00599C.svg)](firmware/libbq28z)
-[![Rust](https://img.shields.io/badge/Host-Rust%202021-DEA584.svg)](client)
+## 已实现功能
 
-面向德州仪器（TI）电量计的生产级、洁净室开源双端库（嵌入式 **ISO C99** + 上位机 **Rust**）与 **STM32G0B1** USB CDC 枢纽固件：对 **`bq28z610` 固件 `v0.17`（Build 22）** 提供最完整、逐字节验证的一等支持，同时采用 Profile 驱动的多芯片可扩展架构，支持通用电量计通信、SREC 固件分析与 FlashStream 转换。
+| 功能 | 编译期开关 | 所需芯片状态 | 说明 |
+|---|---|---|---|
+| 标准遥测（`0x02..0x3D`）、快慢分层轮询、热插拔状态机、USB-PD `BCDB`/`BSDO`/`MIDB` 桥接 | 默认编译（`BQ28Z_ENABLE_INFO=1`） | `SEALED` | `include/bq28z/bq28z_api.h` 提供单项读取接口 |
+| 扩展 MAC（`DAStatus1/2`、`ITStatus`、Safety/PF、字符串） | `BQ28Z_ENABLE_EXT_STATUS` | `SEALED` | 电芯 1/2 电压/电流/温度、DOD0、QMax |
+| 两阶段解锁（`UNSEAL` + `FULL_ACCESS`）、`SEAL`、`RESET`、`PF_CLEAR`、`FET_CONTROL`、`GAUGE_EN` | `BQ28Z_ENABLE_SECURITY` | `SEALED` -> `FULL_ACCESS` | `< 4000 ms` 字间窗口、`4500 ms` 失败冷却、`0x0040`/`0x0030` 封锁 |
+| Data Flash 读取与参数 getter | `BQ28Z_ENABLE_DF_READ` | `SEALED` / `UNSEALED` | 32 B 分块 MAC 读取（`0x3E`） |
+| Data Flash 写入、参数 setter 与密钥更新（`0x0035`） | `BQ28Z_ENABLE_DF_WRITE` | `UNSEALED` / `FULL_ACCESS` | `0x60`/`0x61` 校验和 + 100 ms 提交 + 回读校验 |
+| ROM 模式（`0x0B`）原始 Flash 流式提取 | `BQ28Z_ENABLE_ROM_DUMP` | `FULL_ACCESS` | DF/IF/IFIB 回调流式读取 |
+| ROM 模式（`0x0B`）擦除、行写入与 `.srec` 烧录 | `BQ28Z_ENABLE_ROM_FLASH` | `FULL_ACCESS` | `0x5AAF` IFIB 两阶段提交 + `power_is_safe()` |
+| STM32G0B1 硬件 I2C（DMA）/ 软件模拟 I2C | `BQ28Z_ENABLE_I2C_HW` / `BQ28Z_ENABLE_I2C_SW` | N/A | 100 kHz、时钟延展、9 脉冲总线恢复 |
+| USB CDC 二进制线协议与 STM32G0B1 硬件 CRC | `BQ28Z_ENABLE_USB_PROTO` / `BQ28Z_USE_HW_CRC` | N/A | `SOF \| VER \| CMD \| SEQ \| LEN \| PAYLOAD \| CRC16` |
 
-## 架构概览
-
-- **杜绝原始 I2C 透传**：所有 SMBus/I2C 事务、MAC 校验和（`0x3E`/`0x60`/`0x61`）、两阶段解锁时间窗口（`< 4 s`）及 ROM 模式刷写状态机均在 STM32G0B1 的 `libbq28z` 内原生执行。
-- **Rust 核心动态 SREC / FlashStream 处理**：`bq28z-core` 负责通用 Motorola S-record（`S0/S1/S2/S3/S7/S8/S9`）解析、编码、内存区段分析、FlashStream（`.bq.fs`/`.df.fs`）解析/生成与按 Profile 分块；MCU 仅处理语义命令与原始二进制块流。
-- **Cortex-M0+ 超低开销 C99**：全嵌入式代码零 `malloc`/`free`、热路径纯定点整数运算（mV、mA、0.1 K、mAh、cWh）、零拷贝回调流式读写、静态环形缓冲与确定性有限状态机。
-- **可扩展多芯片配置表**：寄存器映射、Data Flash 偏移与 ROM 几何布局统一抽象至 `bq28z_chip_profile_t`（C）与 `chip_profiles.json`（Rust），扩展 `bq28z620` 等其他 TI 电量计无需改动核心状态机。
-
-## 仓库目录结构
+## 目录结构
 
 ```text
 .
 ├── CMakeLists.txt
-├── firmware/
-│   ├── libbq28z/          # 硬件无关 ISO C99 核心库（bq28z::core）
-│   ├── libbq28z_proto/    # 紧凑 CRC16-CCITT 二进制线协议（bq28z::proto）
-│   └── port_stm32g0b1/    # STM32G0B1 硬件 I2C + 软件模拟 I2C + 无晶振 USB CDC
-├── client/
-│   ├── Cargo.toml
-│   └── crates/
-│       ├── bq28z-core/    # 可复用 Rust 库（Transport、SREC、FlashStream、Profile、Client）
-│       └── bq28z-cli/     # 基于 bq28z-core 的命令行工具
-├── tests/
-│   ├── c/                 # 高保真 bq28z610 v0.17 模拟器、C99 单元测试与 bq28z_host_sim
-│   └── e2e_wire_test.py   # 二进制线协议端到端自动化验证脚本
-└── docs/
-    ├── usb_protocol.md
-    └── rom_protocol.md
+├── include/bq28z/          # 公共 C99 头文件（bq28z.h, bq28z_api.h, bq28z_pd_bridge.h 等）
+├── src/                    # C99 库源文件与 src/internal/ 内部头文件
+├── port/stm32g0b1/         # STM32G0B1 DMA I2C、软件模拟 I2C、HSI48+CRS USB CDC
+├── client/crates/
+│   ├── bq28z-core/         # Rust 库（Transport, SREC, FlashStream, ProfileRegistry, Client）
+│   └── bq28z-cli/          # Rust CLI 工具
+├── examples/               # 4 个可编译 C99 与 Rust 示例
+├── tests/                  # bq28z610 软件模拟器、C99 单元测试、线协议 E2E 脚本
+└── docs/                   # usb_protocol.md, rom_protocol.md
 ```
 
-## STM32G0B1 硬件接线与外设配置
+## 编译期配置与 `#error` 依赖规则
 
-| 信号 | STM32G0B1 默认引脚 | 说明 |
+通过 `include/bq28z/bq28z_config.h`、CMake `-DBQ28Z_ENABLE_*=ON|OFF` 或编译器 `-D` 宏配置：
+
+| 开关 | 默认值 | 关闭（`0`/`OFF`）效果 |
 |---|---|---|
-| `I2C1_SCL` | `PB6`（开漏 + 上拉） | 100 kHz 标准模式（48 MHz 下 `I2C_TIMINGR = 0xB0420F13`），`I2C_NOSTRETCH_DISABLE`，超时 >= 500 ms |
-| `I2C1_SDA` | `PB7`（开漏 + 上拉） | 支持通过 `-DBQ28Z_USE_SW_I2C=1` 切换至支持时钟延展与 9 脉冲恢复的软件模拟 I2C |
-| `USB_DM / DP` | `PA11 / PA12` | 内置 `USB_DRD_FS` PHY，无晶振 `HSI48 + CRS`（USB SOF 同步）；32 脚封装按引脚图配置 `STM32G0_REMAP_PA11_PA12` |
-| `PRES` | `PB0`（开漏输出） | 主机侧开漏电池包唤醒控制（`bq28z610` 芯片本身无 PRES 引脚；刷写期间保持高阻释放） |
-| `PWR_GOOD` | `PB1`（输入） | 电源轨健康监测，门控所有 Data Flash 与 ROM 擦写操作 |
+| `BQ28Z_ENABLE_EXT_STATUS` | `ON` | 移除 `bq28z_info_read_ext_status()` 与 `bq28z_get_cell_voltages_mv()` |
+| `BQ28Z_ENABLE_SECURITY` | `ON` | 不编译 `src/bq28z_sec.c` 并移除安全联合体成员 |
+| `BQ28Z_ENABLE_DF_READ` | `ON` | 移除 Data Flash 读取与 getter |
+| `BQ28Z_ENABLE_DF_WRITE` | `ON` | 移除 Data Flash 写入、setter 与密钥更新 |
+| `BQ28Z_ENABLE_ROM_DUMP` | `ON` | 移除 ROM 模式提取函数 |
+| `BQ28Z_ENABLE_ROM_FLASH` | `ON` | 移除 ROM 模式擦除/写入/提交函数 |
+| `BQ28Z_ENABLE_USB_PROTO` | `ON` | 不编译 `src/bq28z_proto.c` 与 `usb_cdc_service.c` |
+| `BQ28Z_ENABLE_I2C_HW` | `ON` | 不编译 `port/stm32g0b1/src/i2c_hw_stm32g0.c` |
+| `BQ28Z_ENABLE_I2C_SW` | `ON` | 不编译 `port/stm32g0b1/src/i2c_sw_bitbang.c` |
+| `BQ28Z_USE_HW_CRC` | `OFF`（`STM32G0B1xx` 为 `1`） | 使用 32 B 半字节查表 CRC16-CCITT 替代 STM32G0B1 硬件 `CRC` 外设 |
 
-## 快速开始
+编译期 `#error` 规则：
+- `(BQ28Z_ENABLE_DF_WRITE || BQ28Z_ENABLE_ROM_DUMP || BQ28Z_ENABLE_ROM_FLASH) && !BQ28Z_ENABLE_SECURITY` 触发编译错误。
+- `defined(BQ28Z_PORT_STM32G0B1) && !BQ28Z_ENABLE_I2C_HW && !BQ28Z_ENABLE_I2C_SW` 触发编译错误。
 
-### 1. 构建并运行 C99 库与模拟测试
+实测目标文件体积（`gcc 12.2.0`，`-std=c99 -Os -ffunction-sections -fdata-sections`，3 档配置 `.bss` 均为 `0 B`）：
+- 极简只读（仅 `INFO=1`）：`.text = 5,770 B`，`sizeof(bq28z_ctx_t) = 232 B`（64 位）/ 约 148 B（32 位 M0+）。
+- 遥测 + 解锁 + DF 读写（不含 ROM/USB）：`.text = 12,713 B`，`sizeof(bq28z_ctx_t) = 240 B`。
+- 全功能 + USB CDC + SW I2C：`.text = 22,818 B`，`sizeof(bq28z_ctx_t) = 248 B`。
+
+## 集成步骤
+
+### CMake（`add_subdirectory`）
+```cmake
+set(BQ28Z_ENABLE_ROM_DUMP  OFF CACHE BOOL "" FORCE)
+set(BQ28Z_ENABLE_ROM_FLASH OFF CACHE BOOL "" FORCE)
+add_subdirectory(external/stm32g0-bq28z-hub)
+target_link_libraries(app PRIVATE bq28z::core)
+```
+
+### STM32CubeIDE / Makefile
+1. 添加头文件目录：`include`、`src`（内部头文件）及 `port/stm32g0b1/include`。
+2. 加入基础源文件：`src/bq28z_profile.c`、`src/bq28z_core.c`、`src/bq28z_interlock.c`、`src/bq28z_info.c`、`src/bq28z_api.c`。
+3. 按启用开关加入：`src/bq28z_sec.c`、`src/bq28z_df.c`、`src/bq28z_rom.c`、`src/bq28z_proto.c`。
+4. 编译选项加 `-std=c99 -ffunction-sections -fdata-sections`，链接选项加 `-Wl,--gc-sections`。
+
+### 实现 `bq28z_hal_t`（切换硬件 DMA I2C 与软件模拟 I2C）
+```c
+bq28z_hal_t hal = {0};
+#if USE_SW_BITBANG
+bq28z_sw_i2c_init(&sw_bus, &gpio_ops, 5u, 500000u);
+hal.i2c_write = bq28z_sw_i2c_write;
+hal.i2c_read = bq28z_sw_i2c_read;
+hal.i2c_write_read = bq28z_sw_i2c_write_read;
+hal.i2c_bus_recover = bq28z_sw_i2c_recover;
+hal.user_ctx = &sw_bus;
+#else
+bq28z_hw_i2c_init(&hw_bus);
+hal.i2c_write = bq28z_hw_i2c_write;
+hal.i2c_read = bq28z_hw_i2c_read;
+hal.i2c_write_read = bq28z_hw_i2c_write_read;
+hal.i2c_poll = bq28z_hw_i2c_poll;
+hal.i2c_bus_recover = bq28z_hw_i2c_recover;
+hal.user_ctx = &hw_bus;
+#endif
+hal.get_tick_ms = my_get_tick_ms;
+hal.power_is_safe = my_power_is_safe;
+bq28z_init(&gauge, &hal, bq28z_profile_bq28z610_v017());
+```
+
+### Rust（在 `Cargo.toml` 中引入 `bq28z-core`）
+```toml
+[dependencies]
+bq28z-core = { path = "../stm32g0-bq28z-hub/client/crates/bq28z-core" }
+```
+
+## 使用方式与示例
+
+- `examples/c_minimal_readonly/main.c`：关闭全部可选模块的 `SEALED` 遥测示例。
+- `examples/c_unlock_df_edit/main.c`：非阻塞两阶段解锁、Data Flash 读写校验与 `Seal`。
+- `examples/c_stm32g0b1_usb_hub/main.c`：STM32G0B1 USB CDC 枢纽，绑定 `libbq28z` + `libbq28z_proto` + 握手 Arena + `power_is_safe()`。
+- `examples/rust_sdk_usage/src/main.rs`：调用 `bq28z-core` 执行握手、遥测、解锁、`dump_srec` 与 `flash_srec`。
+
+### 非阻塞 `bq28z_poll()` 调用方式
+```c
+bq28z_info_read_std_start(&gauge, &info);
+for (;;) {
+    usb_cdc_service_poll(&cdc_svc);
+    bq28z_status_t st = bq28z_poll(&gauge, HAL_GetTick());
+    if (st != BQ28Z_IN_PROGRESS) { break; }
+}
+```
+
+### Rust CLI 命令（`bq28z-cli`）
+```bash
+bq28z-cli ports
+bq28z-cli -p /dev/ttyACM0 info
+bq28z-cli -p /dev/ttyACM0 status
+bq28z-cli -p /dev/ttyACM0 unlock --unseal 0x12345678 --full-access 0x9ABCDEF0
+bq28z-cli -p /dev/ttyACM0 read-df --addr 0x4240 --len 2
+bq28z-cli -p /dev/ttyACM0 write-df --addr 0x4240 --hex 0000
+bq28z-cli -p /dev/ttyACM0 set-param --name cycle_count --value 0
+bq28z-cli -p /dev/ttyACM0 dump-srec -o backup.srec
+bq28z-cli -p /dev/ttyACM0 flash-srec -i firmware.srec
+bq28z-cli analyze-srec -i firmware.srec
+bq28z-cli srec-to-fs --profile bq28z610_v0_17 -i firmware.srec -o firmware.bq.fs
+```
+
+### 添加新芯片配置表
+- C99：定义 `static const bq28z_chip_profile_t my_chip = { ... };`，通过调用方持有的 `bq28z_profile_registry_t` 调用 `bq28z_profile_register(&reg, &my_chip)` 并用 `bq28z_profile_find(&reg, device_type, fw_version)` 查找。
+- Rust：在 `chip_profiles.json` 中追加芯片节点，命令行传入 `--profiles-file` 与 `--profile <id>`。
+
+## STM32G0B1 接线与安全注意事项
+
+| 信号 | STM32G0B1 引脚 | 硬件要求 |
+|---|---|---|
+| `SCL` | `PB10`（`I2C2`）/ `PB6`（`I2C1`） | 4.7 kOhm 上拉至 3.3 V；100 kHz（48 MHz 下 `I2C_TIMINGR = 0xB0420F13`） |
+| `SDA` | `PB11`（`I2C2`）/ `PB7`（`I2C1`） | 4.7 kOhm 上拉至 3.3 V；`I2C_NOSTRETCH_DISABLE`，超时 `>= 500 ms` |
+| `GND` | `VSS` | 与电池 `P-` / `PACK-` 共地 |
+| `PRES` | `PB0`（开漏输出） | 串 1 kOhm 电阻接电池包唤醒脚（`bq28z610` 芯片本身无 PRES 脚）；刷写期间释放高阻 |
+| `PWR_GOOD` | `PB1`（输入） | 电源监控高电平有效输入，门控 DF/ROM 写入 |
+| `USB_DM / DP` | `PA11 / PA12` | `USB_DRD_FS`，无晶振 `HSI48` + `CRS`（USB SOF）；32 脚封装核对 `STM32G0_REMAP_PA11_PA12` |
+
+注意事项：
+1. 严禁将烧录器或 MCU 的 `3.3 V`/`5 V` 电源脚接入电池 `P+`/`PACK+`。仅连接 `GND`、`SDA`、`SCL` 及可选 `PRES`（串 1 kOhm）。
+2. 硬件 I2C 保持 `I2C_NOSTRETCH_DISABLE` 且超时 `>= 500 ms`。SDA 拉死时调用 `bq28z_bus_recover()` 输出 9 个开漏 SCL 脉冲及 STOP。
+3. `bq28z_rom_flash_write()` 将 IFIB `0x0000..0x0001` 暂存为 `0xFF 0xFF`，仅在 `bq28z_rom_flash_end()` 写入 `0x5AAF`。若此前掉电，芯片停留在 ROM 地址 `0x0B`，可通过 `bq28z_rom_recover()` 或重刷恢复。
+4. Unseal 与 Full Access 密钥仅在运行时传入，不要将原厂密钥或厂商专有文件提交到仓库。
+
+## 构建、测试与许可
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
-```
+python3 tests/e2e_wire_test.py --sim build/tests/c/bq28z_host_sim
 
-### 2. 构建并测试 Rust 工作区（含 C↔Rust 端到端联调）
-
-```bash
 cd client
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 BQ28Z_HOST_SIM_BIN=../build/tests/c/bq28z_host_sim cargo test --workspace
+cd ../examples/rust_sdk_usage && cargo check
 ```
 
-### 3. CLI 使用示例
-
-```bash
-# 列出可用串口
-bq28z-cli ports
-
-# 未鉴权（SEALED）全量标准寄存器与公开 MAC 遥测读取
-bq28z-cli -p /dev/ttyACM0 info
-bq28z-cli -p /dev/ttyACM0 status
-
-# 两阶段自定义密钥解锁（仅运行时传入，严禁硬编码）
-bq28z-cli -p /dev/ttyACM0 unlock --unseal 0x12345678 --full-access 0x9ABCDEF0
-
-# Data Flash 读写与 bq28z610 v0.17 强类型参数修改
-bq28z-cli -p /dev/ttyACM0 read-df --addr 0x4240 --len 2
-bq28z-cli -p /dev/ttyACM0 set-param --name cycle_count --value 0
-
-# 导出与刷写任意 .srec 固件镜像
-bq28z-cli -p /dev/ttyACM0 dump-srec -o backup.srec
-bq28z-cli -p /dev/ttyACM0 flash-srec -i firmware.srec
-
-# 离线多型号 SREC 固件分析与 FlashStream 转换
-bq28z-cli analyze-srec -i firmware.srec
-bq28z-cli srec-to-fs --profile bq28z610_v0_17 -i firmware.srec -o firmware.bq.fs
-```
-
-## 电池刷写安全注意事项
-
-1. **稳定供电互锁**：`libbq28z` 在每次 Data Flash 写入及 ROM 擦除/行编程前均强制检查 `power_is_safe()`。刷写前请确保 MCU 3.3 V 与电池包供电稳定。
-2. **两阶段防变砖提交**：ROM 刷写期间，IFIB 偏移 `0x0000..0x0001` 的有效固件标志 `0x5AAF` 会被暂存为 `0xFF 0xFF`，仅在所有 DF/IF/IFIB 块全部写入完成后于 `bq28z_rom_flash_end()` 最终提交；若中途断电或异常中止，库将拒绝发送 `0x08` 退出命令，使芯片安全停留在 ROM 模式（`0x0B`）等待重刷。
-3. **零硬编码密钥**：固件与上位机不包含任何第三方解锁密钥，所有密钥均在运行时由调用方显式传入。
-
-## 开源协议
-
-MIT — 详见 [LICENSE](LICENSE)。
+基于 [MIT License](LICENSE) 开源。

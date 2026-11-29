@@ -1,0 +1,28 @@
+cmake_minimum_required(VERSION 3.16)
+
+add_executable(example_c_minimal_readonly c_minimal_readonly/main.c)
+target_link_libraries(example_c_minimal_readonly PRIVATE bq28z::core mock_bq28z610)
+if(BQ28Z_ENABLE_I2C_SW)
+    target_link_libraries(example_c_minimal_readonly PRIVATE bq28z::sw_i2c)
+endif()
+target_compile_features(example_c_minimal_readonly PRIVATE c_std_99)
+
+if(BQ28Z_ENABLE_SECURITY AND BQ28Z_ENABLE_DF_READ AND BQ28Z_ENABLE_DF_WRITE)
+    add_executable(example_c_unlock_df_edit c_unlock_df_edit/main.c)
+    target_link_libraries(example_c_unlock_df_edit PRIVATE bq28z::core mock_bq28z610)
+    target_compile_features(example_c_unlock_df_edit PRIVATE c_std_99)
+endif()
+
+if(BQ28Z_ENABLE_SECURITY AND BQ28Z_ENABLE_ROM_DUMP AND BQ28Z_ENABLE_ROM_FLASH AND BQ28Z_ENABLE_USB_PROTO)
+    add_executable(example_c_stm32g0b1_usb_hub c_stm32g0b1_usb_hub/main.c)
+    target_link_libraries(example_c_stm32g0b1_usb_hub PRIVATE bq28z::core bq28z::proto bq28z::usb_cdc mock_bq28z610)
+    target_compile_features(example_c_stm32g0b1_usb_hub PRIVATE c_std_99)
+endif()
+
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    foreach(t example_c_minimal_readonly example_c_unlock_df_edit example_c_stm32g0b1_usb_hub)
+        if(TARGET ${t})
+            target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        endif()
+    endforeach()
+endif()

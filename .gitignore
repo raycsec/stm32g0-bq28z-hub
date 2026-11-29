@@ -32,3 +32,12 @@ __pycache__/
 *.df.fs
 *.gm.fs
 *.srec
+
+# Secrets / local credentials (never commit)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+secrets.*

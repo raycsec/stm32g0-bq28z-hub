@@ -31,44 +31,45 @@ void mock_bq28z610_init(mock_bq28z610_t *dev, uint32_t unseal_key, uint32_t full
     memset(dev->if_mem, 0xFF, sizeof(dev->if_mem));
     memset(dev->ifib, 0xFF, sizeof(dev->ifib));
 
-    /* Valid firmware signature 0x5AAF at IFIB offset 0 */
     dev->ifib[0] = 0xAFu;
     dev->ifib[1] = 0x5Au;
 
-    /* Populate verified bq28z610 v0.17 default DF values */
-    wr16_le(&dev->df[0x0069u], 0x0001u); /* Serial Number */
+    wr16_le(&dev->df[0x0069u], 0x0001u);
     dev->df[0x006Bu] = 17u;
     memcpy(&dev->df[0x006Cu], "Texas Instruments", 17u);
     dev->df[0x0080u] = 8u;
     memcpy(&dev->df[0x0081u], "bq28z610", 8u);
-    wr16_le(&dev->df[0x0206u], 4400u);   /* Qmax Cell 1 */
-    wr16_le(&dev->df[0x0208u], 4400u);   /* Qmax Cell 2 */
-    wr16_le(&dev->df[0x020Au], 4400u);   /* Qmax Pack */
-    dev->df[0x020Eu] = 0x06u;            /* Update Status */
-    wr16_le(&dev->df[0x0240u], 12u);     /* Cycle Count */
-    dev->df[0x0600u] = 0x20u;            /* FET Options */
-    dev->df[0x0602u] = 0x01u;            /* I2C Configuration */
-    wr16_le(&dev->df[0x062Au], 4400u);   /* Design Capacity mAh */
-    wr16_le(&dev->df[0x062Cu], 6336u);   /* Design Capacity cWh */
-    wr16_le(&dev->df[0x062Eu], 7200u);   /* Design Voltage */
-    wr16_le(&dev->df[0x066Eu], 4200u);   /* Std Temp Charging Voltage */
-    wr16_le(&dev->df[0x0670u], 1980u);   /* Std Temp Charging Current Low */
-    wr16_le(&dev->df[0x0672u], 4004u);   /* Std Temp Charging Current Med */
-    wr16_le(&dev->df[0x0674u], 2992u);   /* Std Temp Charging Current High */
-    dev->df[0x069Bu] = 0x11u;            /* DA Configuration */
-    dev->df[0x06AFu] = 0x57u;            /* Enabled Protections A */
-    dev->df[0x06B0u] = 0x35u;            /* Enabled Protections B */
-    dev->df[0x06B1u] = 0x14u;            /* Enabled Protections C */
-    dev->df[0x06B2u] = 0x0Cu;            /* Enabled Protections D */
-    dev->df[0x06FCu] = 0x00u;            /* Enabled PF A */
-    dev->df[0x06FDu] = 0x00u;            /* Enabled PF B */
-    dev->df[0x06FEu] = 0x00u;            /* Enabled PF C */
+    wr16_le(&dev->df[0x0206u], 4400u);
+    wr16_le(&dev->df[0x0208u], 4400u);
+    wr16_le(&dev->df[0x020Au], 4400u);
+    dev->df[0x020Eu] = 0x06u;
+    wr16_le(&dev->df[0x0240u], 12u);
+    dev->df[0x0600u] = 0x20u;
+    dev->df[0x0602u] = 0x01u;
+    wr16_le(&dev->df[0x062Au], 4400u);
+    wr16_le(&dev->df[0x062Cu], 6336u);
+    wr16_le(&dev->df[0x062Eu], 7200u);
+    wr16_le(&dev->df[0x066Eu], 4200u);
+    wr16_le(&dev->df[0x0670u], 1980u);
+    wr16_le(&dev->df[0x0672u], 4004u);
+    wr16_le(&dev->df[0x0674u], 2992u);
+    dev->df[0x069Bu] = 0x11u;
+    dev->df[0x06AFu] = 0x57u;
+    dev->df[0x06B0u] = 0x35u;
+    dev->df[0x06B1u] = 0x14u;
+    dev->df[0x06B2u] = 0x0Cu;
+    dev->df[0x06FCu] = 0x00u;
+    dev->df[0x06FDu] = 0x00u;
+    dev->df[0x06FEu] = 0x00u;
 
     dev->sec_state = BQ28Z_SEC_SEALED;
     dev->in_rom = false;
     dev->unseal_key = unseal_key;
     dev->full_access_key = full_access_key;
+    dev->sim_temp_01k = 2985u;   /* 25.35 C */
+    dev->sim_current_ma = -120;  /* idle safe current */
     dev->power_safe = true;
+    dev->bus_healthy = true;
 }
 
 static void fill_mac_response(mock_bq28z610_t *dev, uint16_t cmd) {
@@ -91,7 +92,6 @@ static void fill_mac_response(mock_bq28z610_t *dev, uint16_t cmd) {
             dev->mac_len = 2u;
             break;
         case 0x0002u:
-            /* Big-endian: 2610 0017 0016 0000 0385 02 0A */
             dev->mac_buf[0] = 0x26u; dev->mac_buf[1] = 0x10u;
             dev->mac_buf[2] = 0x00u; dev->mac_buf[3] = 0x17u;
             dev->mac_buf[4] = 0x00u; dev->mac_buf[5] = 0x16u;
@@ -123,7 +123,6 @@ static void fill_mac_response(mock_bq28z610_t *dev, uint16_t cmd) {
             dev->mac_len = 4u;
             break;
         case 0x0054u: {
-            /* SEC1:SEC0 at bits 9:8, CHG=1(bit2), DSG=1(bit1) */
             uint32_t op = 0x00000006u | (((uint32_t)dev->sec_state & 0x03u) << 8u);
             wr32_le(dev->mac_buf, op);
             dev->mac_len = 4u;
@@ -146,20 +145,20 @@ static void fill_mac_response(mock_bq28z610_t *dev, uint16_t cmd) {
             dev->mac_len = 15u;
             break;
         case 0x0071u:
-            wr16_le(&dev->mac_buf[0], 3920u);   /* Cell 1 mV */
-            wr16_le(&dev->mac_buf[2], 3920u);   /* Cell 2 mV */
-            wr16_le(&dev->mac_buf[8], 7840u);   /* BAT mV */
-            wr16_le(&dev->mac_buf[10], 7835u);  /* PACK mV */
-            wr16_le(&dev->mac_buf[12], (uint16_t)(int16_t)-520);
-            wr16_le(&dev->mac_buf[14], (uint16_t)(int16_t)-520);
-            wr16_le(&dev->mac_buf[20], (uint16_t)(int16_t)-204);
-            wr16_le(&dev->mac_buf[22], (uint16_t)(int16_t)-204);
-            wr16_le(&dev->mac_buf[28], (uint16_t)(int16_t)-408);
-            wr16_le(&dev->mac_buf[30], (uint16_t)(int16_t)-405);
+            wr16_le(&dev->mac_buf[0], 3920u);
+            wr16_le(&dev->mac_buf[2], 3920u);
+            wr16_le(&dev->mac_buf[8], 7840u);
+            wr16_le(&dev->mac_buf[10], 7835u);
+            wr16_le(&dev->mac_buf[12], (uint16_t)dev->sim_current_ma);
+            wr16_le(&dev->mac_buf[14], (uint16_t)dev->sim_current_ma);
+            wr16_le(&dev->mac_buf[20], (uint16_t)(int16_t)-47);
+            wr16_le(&dev->mac_buf[22], (uint16_t)(int16_t)-47);
+            wr16_le(&dev->mac_buf[28], (uint16_t)(int16_t)-94);
+            wr16_le(&dev->mac_buf[30], (uint16_t)(int16_t)-92);
             dev->mac_len = 32u;
             break;
         case 0x0072u:
-            wr16_le(&dev->mac_buf[0], 2985u);
+            wr16_le(&dev->mac_buf[0], dev->sim_temp_01k);
             wr16_le(&dev->mac_buf[2], 2970u);
             wr16_le(&dev->mac_buf[4], 2975u);
             wr16_le(&dev->mac_buf[6], 2990u);
@@ -191,10 +190,10 @@ static uint16_t std_reg_word(mock_bq28z610_t *dev, uint8_t reg) {
     switch (reg) {
         case 0x02u: return (uint16_t)(int16_t)-500;
         case 0x04u: return 410u;
-        case 0x06u: return 2985u;
+        case 0x06u: return dev->sim_temp_01k;
         case 0x08u: return 7840u;
         case 0x0Au: return 0x00C0u;
-        case 0x0Cu: return (uint16_t)(int16_t)-520;
+        case 0x0Cu: return (uint16_t)dev->sim_current_ma;
         case 0x10u: return 3432u;
         case 0x12u: return 4350u;
         case 0x14u: return 2000u;
@@ -205,7 +204,7 @@ static uint16_t std_reg_word(mock_bq28z610_t *dev, uint8_t reg) {
         case 0x1Cu: return rd16_le(&dev->df[0x0069u]);
         case 0x1Eu: return (uint16_t)(int16_t)-2000;
         case 0x20u: return 102u;
-        case 0x22u: return (uint16_t)(int16_t)-408;
+        case 0x22u: return (uint16_t)(int16_t)-94;
         case 0x24u: return 300u;
         case 0x26u: return 4000u;
         case 0x2Au: return rd16_le(&dev->df[0x0240u]);
@@ -248,27 +247,14 @@ static void handle_normal_mac_cmd(mock_bq28z610_t *dev, uint16_t word) {
         dev->sec_state = BQ28Z_SEC_SEALED;
         return;
     }
-    if (word == 0x0041u) {
-        dev->reset_count += 1u;
-        return;
-    }
-    if (word == 0x0029u) {
-        dev->pf_clear_count += 1u;
-        return;
-    }
-    if (word == 0x0022u) {
-        dev->fet_ctrl_count += 1u;
-        return;
-    }
-    if (word == 0x0021u) {
-        dev->gauge_en_count += 1u;
-        return;
-    }
+    if (word == 0x0041u) { dev->reset_count += 1u; return; }
+    if (word == 0x0029u) { dev->pf_clear_count += 1u; return; }
+    if (word == 0x0022u) { dev->fet_ctrl_count += 1u; return; }
+    if (word == 0x0021u) { dev->gauge_en_count += 1u; return; }
     if ((word == 0x0F00u || word == 0x0033u) && dev->sec_state == BQ28Z_SEC_FULL_ACCESS) {
         dev->in_rom = true;
         return;
     }
-
     fill_mac_response(dev, word);
 }
 
@@ -278,31 +264,18 @@ static bq28z_status_t mock_i2c_write(void *u, uint8_t addr7, const uint8_t *tx, 
         dev->inject_bus_fault_once = false;
         return BQ28Z_ERR_I2C_BUS;
     }
-
     if (dev->in_rom) {
-        if (addr7 != 0x0Bu || len == 0u) {
-            return BQ28Z_ERR_I2C_NACK;
-        }
+        if (addr7 != 0x0Bu || len == 0u) { return BQ28Z_ERR_I2C_NACK; }
         uint8_t op = tx[0];
-        if (op == 0x00u && len >= 3u) {
-            dev->rom_offset = rd16_le(&tx[1]);
-        } else if (op == 0x09u && len >= 3u) {
-            dev->rom_ctrl_reg = rd16_le(&tx[1]);
-        } else if (op == 0x0Au && len >= 3u) {
-            if (dev->rom_ctrl_reg == 0x0002u) {
-                dev->rom_bank = rd16_le(&tx[1]);
-            }
-        } else if (op == 0x1Au && len >= 3u) {
-            dev->rom_unlocked = (rd16_le(&tx[1]) == 0x83DEu);
-        } else if (op == 0x11u && len >= 3u && rd16_le(&tx[1]) == 0x83DEu) {
-            memset(dev->df, 0xFF, sizeof(dev->df));
-        } else if (op == 0x07u && len >= 3u && rd16_le(&tx[1]) == 0x83DEu) {
-            memset(dev->if_mem, 0xFF, sizeof(dev->if_mem));
-        } else if (op == 0x06u && len >= 3u && dev->rom_unlocked) {
+        if (op == 0x00u && len >= 3u) { dev->rom_offset = rd16_le(&tx[1]); }
+        else if (op == 0x09u && len >= 3u) { dev->rom_ctrl_reg = rd16_le(&tx[1]); }
+        else if (op == 0x0Au && len >= 3u) { if (dev->rom_ctrl_reg == 0x0002u) { dev->rom_bank = rd16_le(&tx[1]); } }
+        else if (op == 0x1Au && len >= 3u) { dev->rom_unlocked = (rd16_le(&tx[1]) == 0x83DEu); }
+        else if (op == 0x11u && len >= 3u && rd16_le(&tx[1]) == 0x83DEu) { memset(dev->df, 0xFF, sizeof(dev->df)); }
+        else if (op == 0x07u && len >= 3u && rd16_le(&tx[1]) == 0x83DEu) { memset(dev->if_mem, 0xFF, sizeof(dev->if_mem)); }
+        else if (op == 0x06u && len >= 3u && dev->rom_unlocked) {
             dev->rom_unlocked = false;
-            if (dev->rom_bank == 0x00B8u) {
-                memset(dev->ifib, 0xFF, sizeof(dev->ifib));
-            }
+            if (dev->rom_bank == 0x00B8u) { memset(dev->ifib, 0xFF, sizeof(dev->ifib)); }
         } else if (op == 0x0Fu && len >= 4u) {
             uint8_t cnt = tx[1];
             uint16_t addr = rd16_le(&tx[2]);
@@ -315,25 +288,17 @@ static bq28z_status_t mock_i2c_write(void *u, uint8_t addr7, const uint8_t *tx, 
             uint16_t off = rd16_le(&tx[2]);
             size_t dlen = (size_t)(cnt - 2u);
             if (dev->rom_bank == 0x00B8u) {
-                if ((size_t)off + dlen <= sizeof(dev->ifib)) {
-                    memcpy(&dev->ifib[off], &tx[4], dlen);
-                }
+                if ((size_t)off + dlen <= sizeof(dev->ifib)) { memcpy(&dev->ifib[off], &tx[4], dlen); }
             } else {
-                if ((size_t)off + dlen <= sizeof(dev->if_mem)) {
-                    memcpy(&dev->if_mem[off], &tx[4], dlen);
-                }
+                if ((size_t)off + dlen <= sizeof(dev->if_mem)) { memcpy(&dev->if_mem[off], &tx[4], dlen); }
             }
         } else if (op == 0x08u) {
-            if (dev->ifib[0] == 0xAFu && dev->ifib[1] == 0x5Au) {
-                dev->in_rom = false;
-            }
+            if (dev->ifib[0] == 0xAFu && dev->ifib[1] == 0x5Au) { dev->in_rom = false; }
         }
         return BQ28Z_OK;
     }
 
-    if (addr7 != 0x55u || len == 0u) {
-        return BQ28Z_ERR_I2C_NACK;
-    }
+    if (addr7 != 0x55u || len == 0u) { return BQ28Z_ERR_I2C_NACK; }
     if (tx[0] == 0x3Eu && len >= 3u) {
         uint16_t cmd = rd16_le(&tx[1]);
         if (len == 3u) {
@@ -341,9 +306,7 @@ static bq28z_status_t mock_i2c_write(void *u, uint8_t addr7, const uint8_t *tx, 
         } else {
             dev->mac_last_cmd = cmd;
             dev->mac_staged_len = len - 3u;
-            if (dev->mac_staged_len > 32u) {
-                dev->mac_staged_len = 32u;
-            }
+            if (dev->mac_staged_len > 32u) { dev->mac_staged_len = 32u; }
             memcpy(dev->mac_staged_data, &tx[3], dev->mac_staged_len);
         }
         return BQ28Z_OK;
@@ -358,9 +321,7 @@ static bq28z_status_t mock_i2c_write(void *u, uint8_t addr7, const uint8_t *tx, 
             csum != mac_csum(tmp, 2u + dev->mac_staged_len)) {
             return BQ28Z_ERR_CHECKSUM;
         }
-        if (dev->sec_state == BQ28Z_SEC_SEALED) {
-            return BQ28Z_ERR_SECURITY;
-        }
+        if (dev->sec_state == BQ28Z_SEC_SEALED) { return BQ28Z_ERR_SECURITY; }
         if (dev->mac_last_cmd >= 0x4000u && dev->mac_last_cmd < 0x6000u) {
             size_t off = (size_t)(dev->mac_last_cmd - 0x4000u);
             if (off + dev->mac_staged_len <= sizeof(dev->df)) {
@@ -397,22 +358,14 @@ static bq28z_status_t mock_i2c_write_read(void *u, uint8_t addr7,
         dev->inject_bus_fault_once = false;
         return BQ28Z_ERR_I2C_BUS;
     }
-
     if (dev->in_rom) {
-        if (addr7 != 0x0Bu || tx_len < 1u) {
-            return BQ28Z_ERR_I2C_NACK;
-        }
+        if (addr7 != 0x0Bu || tx_len < 1u) { return BQ28Z_ERR_I2C_NACK; }
         uint8_t op = tx[0];
-        if (op == 0x0Du && rx_len >= 2u) {
-            wr16_le(rx, 0x9002u);
-            return BQ28Z_OK;
-        }
+        if (op == 0x0Du && rx_len >= 2u) { wr16_le(rx, 0x9002u); return BQ28Z_OK; }
         if (op == 0x0Eu && rx_len >= 33u) {
             rx[0] = 32u;
             size_t off = (dev->rom_offset >= 0x4000u) ? (size_t)(dev->rom_offset - 0x4000u) : 0u;
-            if (off + 32u <= sizeof(dev->df)) {
-                memcpy(&rx[1], &dev->df[off], 32u);
-            }
+            if (off + 32u <= sizeof(dev->df)) { memcpy(&rx[1], &dev->df[off], 32u); }
             return BQ28Z_OK;
         }
         if (op == 0x02u && rx_len >= 33u) {
@@ -431,9 +384,7 @@ static bq28z_status_t mock_i2c_write_read(void *u, uint8_t addr7,
         return BQ28Z_ERR_I2C_NACK;
     }
 
-    if (addr7 != 0x55u || tx_len < 1u) {
-        return BQ28Z_ERR_I2C_NACK;
-    }
+    if (addr7 != 0x55u || tx_len < 1u) { return BQ28Z_ERR_I2C_NACK; }
     uint8_t reg = tx[0];
     if (reg == 0x3Eu && rx_len == 36u) {
         memset(rx, 0, 36u);
@@ -443,48 +394,40 @@ static bq28z_status_t mock_i2c_write_read(void *u, uint8_t addr7,
         rx[35] = (uint8_t)(dev->mac_len + 4u);
         return BQ28Z_OK;
     }
-
     for (size_t i = 0u; i + 1u < rx_len; i += 2u) {
-        uint16_t w = std_reg_word(dev, (uint8_t)(reg + i));
-        wr16_le(&rx[i], w);
+        wr16_le(&rx[i], std_reg_word(dev, (uint8_t)(reg + i)));
     }
     return BQ28Z_OK;
 }
 
 static bq28z_status_t mock_bus_recover(void *u) {
-    mock_bq28z610_t *dev = (mock_bq28z610_t *)u;
-    dev->bus_recover_count += 1u;
+    ((mock_bq28z610_t *)u)->bus_recover_count += 1u;
     return BQ28Z_OK;
 }
-
-static void mock_delay_ms(void *u, uint32_t ms) {
+static void mock_yield(void *u) {
     mock_bq28z610_t *dev = (mock_bq28z610_t *)u;
-    dev->tick_ms += ms;
+    dev->yield_count += 1u;
+    dev->tick_ms += 1u;
 }
-
-static uint32_t mock_get_tick_ms(void *u) {
-    mock_bq28z610_t *dev = (mock_bq28z610_t *)u;
-    return dev->tick_ms;
-}
-
-static void mock_pres_set(void *u, bool assert_low) {
-    mock_bq28z610_t *dev = (mock_bq28z610_t *)u;
-    dev->pres_asserted_low = assert_low;
-}
-
-static bool mock_power_is_safe(void *u) {
-    mock_bq28z610_t *dev = (mock_bq28z610_t *)u;
-    return dev->power_safe;
-}
+static void mock_delay_ms(void *u, uint32_t ms) { ((mock_bq28z610_t *)u)->tick_ms += ms; }
+static uint32_t mock_get_tick_ms(void *u) { return ((mock_bq28z610_t *)u)->tick_ms; }
+static void mock_pres_set(void *u, bool assert_low) { ((mock_bq28z610_t *)u)->pres_asserted_low = assert_low; }
+static bool mock_pres_is_asserted(void *u) { return ((mock_bq28z610_t *)u)->pres_asserted_low; }
+static bool mock_power_is_safe(void *u) { return ((mock_bq28z610_t *)u)->power_safe; }
+static bool mock_bus_is_healthy(void *u) { return ((mock_bq28z610_t *)u)->bus_healthy; }
 
 void mock_bq28z610_bind_hal(mock_bq28z610_t *dev, bq28z_hal_t *hal_out) {
+    memset(hal_out, 0, sizeof(*hal_out));
     hal_out->i2c_write = mock_i2c_write;
     hal_out->i2c_read = mock_i2c_read;
     hal_out->i2c_write_read = mock_i2c_write_read;
     hal_out->i2c_bus_recover = mock_bus_recover;
+    hal_out->yield = mock_yield;
     hal_out->delay_ms = mock_delay_ms;
     hal_out->get_tick_ms = mock_get_tick_ms;
     hal_out->pres_set = mock_pres_set;
+    hal_out->pres_is_asserted = mock_pres_is_asserted;
     hal_out->power_is_safe = mock_power_is_safe;
+    hal_out->bus_is_healthy = mock_bus_is_healthy;
     hal_out->user_ctx = dev;
 }

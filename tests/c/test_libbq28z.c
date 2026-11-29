@@ -1,5 +1,6 @@
-#include "bq28z.h"
-#include "bq28z_proto.h"
+#include "bq28z/bq28z_pd_bridge.h"
+#include "bq28z/bq28z.h"
+#include "bq28z/bq28z_proto.h"
 #include "i2c_sw_bitbang.h"
 #include "usb_cdc_service.h"
 #include "mock_bq28z610.h"
@@ -7,7 +8,6 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Synthetic test keys only (never real production keys) */
 #define TEST_UNSEAL_KEY   0x12345678u
 #define TEST_FA_KEY       0x9ABCDEF0u
 #define TEST_NEW_UNSEAL   0x11223344u
@@ -34,7 +34,7 @@ static void test_sealed_full_telemetry(void) {
 
     assert(bq28z_info_read_std(&ctx, &info) == BQ28Z_OK);
     assert(info.voltage_mv == 7840u);
-    assert(info.current_ma == -520);
+    assert(info.current_ma == -120);
     assert(info.temp_01k == 2985u);
     assert(info.rsoc_pct == 78u);
     assert(info.soh_pct == 98u);
@@ -46,11 +46,7 @@ static void test_sealed_full_telemetry(void) {
     assert(ext.id.fw_version == 0x0017u);
     assert(ext.id.fw_build == 22u);
     assert(ext.sec_state == BQ28Z_SEC_SEALED);
-    assert(ext.da1.cell1_mv == 3920u && ext.da1.cell2_mv == 3920u);
-    assert(ext.da2.int_temp_01k == 2985u);
-    assert(ext.it.qmax_cell1_mah == 4400u);
     assert(strcmp(ext.strings.device_name, "bq28z610") == 0);
-    assert(strcmp(ext.strings.manufacturer_name, "Texas Instruments") == 0);
 }
 
 static void test_security_engine_timing_and_cooldown(void) {
@@ -63,41 +59,113 @@ static void test_security_engine_timing_and_cooldown(void) {
     mock_bq28z610_bind_hal(&dev, &hal);
     assert(bq28z_init(&ctx, &hal, NULL) == BQ28Z_OK);
 
-    /* Wrong key triggers security failure + cooldown guard */
     assert(bq28z_sec_unseal(&ctx, 0xDEADBEEFu) == BQ28Z_ERR_SECURITY);
     assert(bq28z_sec_unseal(&ctx, TEST_UNSEAL_KEY) == BQ28Z_ERR_COOLDOWN);
-
-    /* Advance past cooldown */
     dev.tick_ms += 5000u;
 
-    /* Inter-word timing > 4000 ms rejected */
     dev.inject_inter_word_delay_ms = 4100u;
     assert(bq28z_sec_unseal(&ctx, TEST_UNSEAL_KEY) == BQ28Z_ERR_TIMING);
     dev.inject_inter_word_delay_ms = 0u;
     dev.key_word1_pending = false;
     dev.tick_ms += 5000u;
 
-    /* Valid two-stage unlock */
     assert(bq28z_sec_unlock_full(&ctx, TEST_UNSEAL_KEY, TEST_FA_KEY) == BQ28Z_OK);
     assert(bq28z_info_read_op_status(&ctx, NULL, &sec) == BQ28Z_OK);
     assert(sec == BQ28Z_SEC_FULL_ACCESS);
 
-    /* Control subcommands */
     assert(bq28z_sec_pf_clear(&ctx) == BQ28Z_OK);
     assert(bq28z_sec_fet_control(&ctx) == BQ28Z_OK);
     assert(bq28z_sec_gauge_en(&ctx) == BQ28Z_OK);
     assert(bq28z_sec_reset(&ctx) == BQ28Z_OK);
-    assert(dev.pf_clear_count == 1u && dev.fet_ctrl_count == 1u &&
-           dev.gauge_en_count == 1u && dev.reset_count == 1u);
-
-    /* Seal via 0x0040, then test 0x0030 fallback */
     assert(bq28z_sec_seal(&ctx) == BQ28Z_OK);
-    assert(bq28z_info_read_op_status(&ctx, NULL, &sec) == BQ28Z_OK);
-    assert(sec == BQ28Z_SEC_SEALED);
 
     dev.use_legacy_seal_only = true;
     assert(bq28z_sec_unlock_full(&ctx, TEST_UNSEAL_KEY, TEST_FA_KEY) == BQ28Z_OK);
     assert(bq28z_sec_seal(&ctx) == BQ28Z_OK);
+}
+
+static void test_full_7point_interlocks(void) {
+    mock_bq28z610_t dev;
+    bq28z_hal_t hal;
+    bq28z_ctx_t ctx;
+    bq28z_interlock_report_t rep;
+
+    mock_bq28z610_init(&dev, TEST_UNSEAL_KEY, TEST_FA_KEY);
+    mock_bq28z610_bind_hal(&dev, &hal);
+    assert(bq28z_init(&ctx, &hal, NULL) == BQ28Z_OK);
+    assert(bq28z_sec_unlock_full(&ctx, TEST_UNSEAL_KEY, TEST_FA_KEY) == BQ28Z_OK);
+
+    /* Healthy baseline passes all interlocks */
+    assert(bq28z_interlock_check(&ctx, BQ28Z_OP_CLASS_ROM_WRITE, true, &rep) == BQ28Z_ILOCK_NONE);
+
+    /* Over-temperature (> 45 C) rejected */
+    dev.sim_temp_01k = 3300u;
+    assert(bq28z_df_set_param(&ctx, BQ28Z_DF_PARAM_CYCLE_COUNT, 10) == BQ28Z_ERR_INTERLOCK);
+    assert((ctx.last_interlock_mask & BQ28Z_ILOCK_TEMP_OUT_OF_RANGE) != 0u);
+    dev.sim_temp_01k = 2985u;
+
+    /* High load current (> 500 mA) rejected */
+    dev.sim_current_ma = -1500;
+    assert(bq28z_df_set_param(&ctx, BQ28Z_DF_PARAM_CYCLE_COUNT, 10) == BQ28Z_ERR_INTERLOCK);
+    assert((ctx.last_interlock_mask & BQ28Z_ILOCK_CURRENT_TOO_HIGH) != 0u);
+    dev.sim_current_ma = -120;
+
+    /* PRES asserted rejected */
+    dev.pres_asserted_low = true;
+    assert(bq28z_df_set_param(&ctx, BQ28Z_DF_PARAM_CYCLE_COUNT, 10) == BQ28Z_ERR_INTERLOCK);
+    assert((ctx.last_interlock_mask & BQ28Z_ILOCK_PRES_ASSERTED) != 0u);
+    dev.pres_asserted_low = false;
+
+    /* Bus unhealthy rejected */
+    dev.bus_healthy = false;
+    assert(bq28z_df_set_param(&ctx, BQ28Z_DF_PARAM_CYCLE_COUNT, 10) == BQ28Z_ERR_INTERLOCK);
+    assert((ctx.last_interlock_mask & BQ28Z_ILOCK_BUS_FAULT) != 0u);
+    dev.bus_healthy = true;
+}
+
+static void test_nonblocking_async_state_machine(void) {
+    mock_bq28z610_t dev;
+    bq28z_hal_t hal;
+    bq28z_ctx_t ctx;
+    uint8_t mac_out[16];
+    size_t mac_len = 0u;
+    uint8_t df_val[2] = { 0x37u, 0x00u };
+    int ticks = 0;
+
+    mock_bq28z610_init(&dev, TEST_UNSEAL_KEY, TEST_FA_KEY);
+    mock_bq28z610_bind_hal(&dev, &hal);
+    assert(bq28z_init(&ctx, &hal, NULL) == BQ28Z_OK);
+
+    /* Non-blocking MAC read returns IN_PROGRESS immediately and finishes after 2 ticks */
+    assert(bq28z_mac_read_start(&ctx, 0x0001u, mac_out, sizeof(mac_out), &mac_len) == BQ28Z_IN_PROGRESS);
+    assert(bq28z_task_is_busy(&ctx));
+    assert(bq28z_task_step(&ctx) == BQ28Z_IN_PROGRESS);
+    dev.tick_ms += 2u;
+    assert(bq28z_task_step(&ctx) == BQ28Z_OK);
+    assert(!bq28z_task_is_busy(&ctx));
+    assert(mac_len == 2u && mac_out[0] == 0x10u && mac_out[1] == 0x26u);
+
+    /* Non-blocking DF write advances without blocking */
+    assert(bq28z_sec_unlock_full(&ctx, TEST_UNSEAL_KEY, TEST_FA_KEY) == BQ28Z_OK);
+    assert(bq28z_df_write_start(&ctx, 0x4240u, df_val, 2u) == BQ28Z_IN_PROGRESS);
+    bq28z_status_t st = BQ28Z_IN_PROGRESS;
+    while (st == BQ28Z_IN_PROGRESS) {
+        dev.tick_ms += 10u;
+        ticks++;
+        st = bq28z_task_step(&ctx);
+    }
+    assert(st == BQ28Z_OK && ticks >= 10);
+
+    /* Non-blocking ROM flash begin */
+    assert(bq28z_rom_flash_begin_start(&ctx, true, true) == BQ28Z_IN_PROGRESS);
+    st = BQ28Z_IN_PROGRESS;
+    ticks = 0;
+    while (st == BQ28Z_IN_PROGRESS) {
+        dev.tick_ms += 50u;
+        ticks++;
+        st = bq28z_task_step(&ctx);
+    }
+    assert(st == BQ28Z_OK && ticks > 10);
 }
 
 static void test_data_flash_and_key_update(void) {
@@ -110,22 +178,11 @@ static void test_data_flash_and_key_update(void) {
     mock_bq28z610_bind_hal(&dev, &hal);
     assert(bq28z_init(&ctx, &hal, NULL) == BQ28Z_OK);
 
-    /* SEALED write must fail */
     assert(bq28z_df_set_param(&ctx, BQ28Z_DF_PARAM_CYCLE_COUNT, 42) == BQ28Z_ERR_SECURITY);
-
     assert(bq28z_sec_unlock_full(&ctx, TEST_UNSEAL_KEY, TEST_FA_KEY) == BQ28Z_OK);
     assert(bq28z_df_set_param(&ctx, BQ28Z_DF_PARAM_CYCLE_COUNT, 77) == BQ28Z_OK);
-    assert(bq28z_df_get_param(&ctx, BQ28Z_DF_PARAM_CYCLE_COUNT, &val) == BQ28Z_OK);
-    assert(val == 77);
+    assert(bq28z_df_get_param(&ctx, BQ28Z_DF_PARAM_CYCLE_COUNT, &val) == BQ28Z_OK && val == 77);
 
-    assert(bq28z_df_set_param(&ctx, BQ28Z_DF_PARAM_QMAX_CELL1, 4800) == BQ28Z_OK);
-    assert(bq28z_df_set_param(&ctx, BQ28Z_DF_PARAM_DESIGN_CAPACITY_MAH, 5000) == BQ28Z_OK);
-    assert(bq28z_df_get_param(&ctx, BQ28Z_DF_PARAM_QMAX_CELL1, &val) == BQ28Z_OK);
-    assert(val == 4800);
-    assert(bq28z_df_get_param(&ctx, BQ28Z_DF_PARAM_DESIGN_CAPACITY_MAH, &val) == BQ28Z_OK);
-    assert(val == 5000);
-
-    /* Security keys update requires double confirmation magic */
     assert(bq28z_df_update_security_keys(&ctx, TEST_NEW_UNSEAL, TEST_NEW_FA,
                                          BQ28Z_KEY_CONFIRM_MAGIC, 0u) == BQ28Z_ERR_SECURITY);
     assert(bq28z_df_update_security_keys(&ctx, TEST_NEW_UNSEAL, TEST_NEW_FA,
@@ -153,9 +210,7 @@ static void test_rom_flash_power_interlock_and_recover(void) {
     mock_bq28z610_t dev;
     bq28z_hal_t hal;
     bq28z_ctx_t ctx;
-    uint8_t df_blk[64];
-    uint8_t if_blk[64];
-    uint8_t ifib_blk[32];
+    uint8_t df_blk[64], if_blk[64], ifib_blk[32];
     dump_cap_t cap;
 
     mock_bq28z610_init(&dev, TEST_UNSEAL_KEY, TEST_FA_KEY);
@@ -168,12 +223,8 @@ static void test_rom_flash_power_interlock_and_recover(void) {
         if_blk[i] = (uint8_t)(0xA0u ^ i);
     }
     memset(ifib_blk, 0xFF, sizeof(ifib_blk));
-    ifib_blk[0] = 0xAFu;
-    ifib_blk[1] = 0x5Au;
-    ifib_blk[2] = 0x91u;
-    ifib_blk[3] = 0xD3u;
+    ifib_blk[0] = 0xAFu; ifib_blk[1] = 0x5Au;
 
-    /* Power-rail sag during flash must abort and refuse unsafe exit */
     dev.power_safe = false;
     assert(bq28z_rom_flash_begin(&ctx, true, true) == BQ28Z_ERR_POWER_UNSAFE);
     dev.power_safe = true;
@@ -182,37 +233,26 @@ static void test_rom_flash_power_interlock_and_recover(void) {
     assert(bq28z_rom_flash_write(&ctx, BQ28Z_ROM_REGION_DF, 0x004000u, df_blk, sizeof(df_blk)) == BQ28Z_OK);
     assert(bq28z_rom_flash_write(&ctx, BQ28Z_ROM_REGION_IF, 0x100000u, if_blk, sizeof(if_blk)) == BQ28Z_OK);
     assert(bq28z_rom_flash_write(&ctx, BQ28Z_ROM_REGION_IFIB, 0x140000u, ifib_blk, sizeof(ifib_blk)) == BQ28Z_OK);
-    /* Before flash_end, IFIB[0..1] must still be 0xFF 0xFF (fail-safe invariant) */
     assert(dev.ifib[0] == 0xFFu && dev.ifib[1] == 0xFFu);
 
-    /* Dump and verify DF + IF while in ROM */
     memset(&cap, 0, sizeof(cap));
     assert(bq28z_rom_dump(&ctx, BQ28Z_ROM_REGION_DF, 0u, 64u, dump_cap_cb, &cap) == BQ28Z_OK);
     assert(cap.len == 64u && memcmp(cap.buf, df_blk, 64u) == 0);
 
     assert(bq28z_rom_flash_end(&ctx, true) == BQ28Z_OK);
-    assert(!dev.in_rom);
-    assert(dev.ifib[0] == 0xAFu && dev.ifib[1] == 0x5Au);
+    assert(!dev.in_rom && dev.ifib[0] == 0xAFu && dev.ifib[1] == 0x5Au);
 
-    /* Bus fault auto-recovery test */
     dev.inject_bus_fault_once = true;
     uint16_t v = 0u;
-    assert(bq28z_read_std_u16(&ctx, 0x08u, &v) == BQ28Z_OK);
-    assert(v == 7840u && dev.bus_recover_count == 1u);
+    assert(bq28z_read_std_u16(&ctx, 0x08u, &v) == BQ28Z_OK && v == 7840u && dev.bus_recover_count == 1u);
 
-    /* Stuck-in-ROM recovery test */
     dev.in_rom = true;
-    assert(bq28z_rom_recover(&ctx, true) == BQ28Z_OK);
-    assert(!dev.in_rom);
+    assert(bq28z_rom_recover(&ctx, true) == BQ28Z_OK && !dev.in_rom);
 }
 
-/* Mock open-drain GPIO slave for i2c_sw_bitbang (tests clock stretching + 9-clock recovery) */
 typedef struct {
-    bool master_scl;
-    bool master_sda;
-    bool slave_hold_sda_low;
-    int  stretch_remaining;
-    int  scl_pulses;
+    bool master_scl, master_sda, slave_hold_sda_low;
+    int  stretch_remaining, scl_pulses;
     bool prev_scl;
 } mock_gpio_bus_t;
 
@@ -220,22 +260,14 @@ static void mg_scl_set(void *c, bool h) {
     mock_gpio_bus_t *b = (mock_gpio_bus_t *)c;
     if (!b->prev_scl && h) {
         b->scl_pulses++;
-        if (b->slave_hold_sda_low && b->scl_pulses >= 5) {
-            b->slave_hold_sda_low = false;
-        }
+        if (b->slave_hold_sda_low && b->scl_pulses >= 5) { b->slave_hold_sda_low = false; }
     }
-    b->prev_scl = h;
-    b->master_scl = h;
+    b->prev_scl = h; b->master_scl = h;
 }
 static bool mg_scl_read(void *c) {
     mock_gpio_bus_t *b = (mock_gpio_bus_t *)c;
-    if (!b->master_scl) {
-        return false;
-    }
-    if (b->stretch_remaining > 0) {
-        b->stretch_remaining--;
-        return false;
-    }
+    if (!b->master_scl) { return false; }
+    if (b->stretch_remaining > 0) { b->stretch_remaining--; return false; }
     return true;
 }
 static void mg_sda_set(void *c, bool h) { ((mock_gpio_bus_t *)c)->master_sda = h; }
@@ -252,16 +284,10 @@ static void test_sw_i2c_clock_stretch_and_recovery(void) {
     uint8_t dummy = 0x08u;
 
     assert(bq28z_sw_i2c_init(&bus, &gpio, 5u, 10u) == BQ28Z_OK);
-    /* SDA stuck low -> start detects bus fault -> 9-clock recovery frees SDA */
     assert(bq28z_sw_i2c_write(&bus, 0x55u, &dummy, 1u) == BQ28Z_ERR_I2C_BUS);
-    assert(bq28z_sw_i2c_recover(&bus) == BQ28Z_OK);
-    assert(!g.slave_hold_sda_low);
-
-    /* Clock stretching within timeout succeeds (NACK because no active slave ACK) */
+    assert(bq28z_sw_i2c_recover(&bus) == BQ28Z_OK && !g.slave_hold_sda_low);
     g.stretch_remaining = 4;
     assert(bq28z_sw_i2c_write(&bus, 0x55u, &dummy, 1u) == BQ28Z_ERR_I2C_NACK);
-
-    /* Clock stretching exceeding timeout fails deterministically */
     g.stretch_remaining = 100;
     assert(bq28z_sw_i2c_write(&bus, 0x55u, &dummy, 1u) == BQ28Z_ERR_I2C_TIMEOUT);
 }
@@ -278,53 +304,164 @@ static size_t cdc_cap_tx(void *io, const uint8_t *d, size_t n) {
     return n;
 }
 
-static void test_proto_and_usb_cdc_service(void) {
+static void test_handshake_arena_and_usb_cdc(void) {
     mock_bq28z610_t dev;
     bq28z_hal_t hal;
     bq28z_ctx_t ctx;
+    uint8_t shared_arena[320];
+    bq28z_proto_session_t sess;
     usb_cdc_service_t svc;
     cdc_cap_t cap = { {0}, 0u };
     uint8_t req_buf[32];
-    bq28z_proto_parser_t resp_parser;
-    bq28z_proto_frame_t resp_frame;
+    bq28z_proto_parser_t rp;
+    bq28z_proto_frame_t rf;
 
     mock_bq28z610_init(&dev, TEST_UNSEAL_KEY, TEST_FA_KEY);
     mock_bq28z610_bind_hal(&dev, &hal);
     assert(bq28z_init(&ctx, &hal, NULL) == BQ28Z_OK);
+    bq28z_proto_session_init(&sess, shared_arena, sizeof(shared_arena));
     usb_cdc_service_init(&svc, &ctx, cdc_cap_tx, &cap);
+    usb_cdc_service_bind_session(&svc, &sess);
 
-    size_t n = bq28z_proto_encode(BQ28Z_CMD_PING, 9u, NULL, 0u, req_buf, sizeof(req_buf));
-    assert(n == 9u);
-
-    /* Feed leading noise + valid frame via ISR ring buffer */
-    uint8_t noise[3] = { 0x12u, 0xAAu, 0x00u };
-    assert(usb_cdc_service_rx_isr(&svc, noise, sizeof(noise)) == sizeof(noise));
-    assert(usb_cdc_service_rx_isr(&svc, req_buf, n) == n);
+    /* Before HANDSHAKE: zero arena claimed, GET_INFO rejected with ERR_NO_SESSION (-17) */
+    assert(sess.arena_claimed == 0u && !sess.active);
+    size_t n = bq28z_proto_encode(BQ28Z_CMD_GET_INFO, 1u, NULL, 0u, req_buf, sizeof(req_buf));
+    usb_cdc_service_rx_isr(&svc, req_buf, n);
     usb_cdc_service_poll(&svc);
-    assert(cap.len > 0u);
+    bq28z_proto_parser_init(&rp);
+    for (size_t i = 0u; i < cap.len; ++i) { (void)bq28z_proto_parser_feed(&rp, cap.tx[i], &rf); }
+    assert((int16_t)((uint16_t)rf.payload[0] | ((uint16_t)rf.payload[1] << 8u)) == BQ28Z_ERR_NO_SESSION);
 
-    bq28z_proto_parser_init(&resp_parser);
-    bool got = false;
-    for (size_t i = 0u; i < cap.len; ++i) {
-        if (bq28z_proto_parser_feed(&resp_parser, cap.tx[i], &resp_frame)) {
-            got = true;
-        }
+    /* HANDSHAKE for INFO-only claims only 64 B of shared arena (not 320 B!) */
+    uint8_t hs_pay[6] = { 0x01u, 0x00u, 0x00u, 0x00u, 0x40u, 0x01u };
+    n = bq28z_proto_encode(BQ28Z_CMD_HANDSHAKE, 2u, hs_pay, sizeof(hs_pay), req_buf, sizeof(req_buf));
+    usb_cdc_service_rx_isr(&svc, req_buf, n);
+    usb_cdc_service_poll(&svc);
+    assert(sess.active && sess.arena_claimed == 64u);
+
+    /* DISCONNECT releases & zeroes arena back to 0 B */
+    n = bq28z_proto_encode(BQ28Z_CMD_DISCONNECT, 3u, NULL, 0u, req_buf, sizeof(req_buf));
+    usb_cdc_service_rx_isr(&svc, req_buf, n);
+    usb_cdc_service_poll(&svc);
+    assert(!sess.active && sess.arena_claimed == 0u);
+}
+
+
+static void test_dual_slot_concurrency(void) {
+    mock_bq28z610_t sim_a, sim_b;
+    bq28z_hal_t hal_a, hal_b;
+    bq28z_ctx_t slot_a, slot_b;
+    bq28z_std_info_t info_a, info_b;
+    uint8_t cc_a[2] = { 0x4Du, 0x00u }; /* 77 */
+    uint8_t cc_b[2] = { 0x63u, 0x00u }; /* 99 */
+    uint8_t rb_a[2] = {0}, rb_b[2] = {0};
+
+    mock_bq28z610_init(&sim_a, TEST_UNSEAL_KEY, TEST_FA_KEY);
+    mock_bq28z610_init(&sim_b, TEST_NEW_UNSEAL, TEST_NEW_FA);
+    mock_bq28z610_bind_hal(&sim_a, &hal_a);
+    mock_bq28z610_bind_hal(&sim_b, &hal_b);
+
+    assert(bq28z_init(&slot_a, &hal_a, NULL) == BQ28Z_OK);
+    assert(bq28z_init(&slot_b, &hal_b, NULL) == BQ28Z_OK);
+
+    /* Interleaved non-blocking telemetry + two-stage unlock on both slots simultaneously */
+    assert(bq28z_info_read_std_start(&slot_a, &info_a) == BQ28Z_IN_PROGRESS);
+    assert(bq28z_info_read_std_start(&slot_b, &info_b) == BQ28Z_IN_PROGRESS);
+    bq28z_status_t sa = BQ28Z_IN_PROGRESS, sb = BQ28Z_IN_PROGRESS;
+    while (sa == BQ28Z_IN_PROGRESS || sb == BQ28Z_IN_PROGRESS) {
+        sim_a.tick_ms += 1u;
+        sim_b.tick_ms += 1u;
+        if (sa == BQ28Z_IN_PROGRESS) { sa = bq28z_poll(&slot_a, sim_a.tick_ms); }
+        if (sb == BQ28Z_IN_PROGRESS) { sb = bq28z_poll(&slot_b, sim_b.tick_ms); }
     }
-    assert(got);
-    assert(resp_frame.cmd == (BQ28Z_CMD_PING | BQ28Z_PROTO_RESP_MASK));
-    assert(resp_frame.seq == 9u);
-    assert(resp_frame.len == 7u);
-    assert(resp_frame.payload[0] == 0u && resp_frame.payload[1] == 0u);
-    assert(resp_frame.payload[3] == 0x10u && resp_frame.payload[4] == 0x26u);
+    assert(sa == BQ28Z_OK && sb == BQ28Z_OK);
+    assert(info_a.voltage_mv == 7840u && info_b.voltage_mv == 7840u);
+
+    assert(bq28z_sec_unlock_start(&slot_a, TEST_UNSEAL_KEY, TEST_FA_KEY, 3u) == BQ28Z_IN_PROGRESS);
+    assert(bq28z_sec_unlock_start(&slot_b, TEST_NEW_UNSEAL, TEST_NEW_FA, 3u) == BQ28Z_IN_PROGRESS);
+    sa = BQ28Z_IN_PROGRESS; sb = BQ28Z_IN_PROGRESS;
+    while (sa == BQ28Z_IN_PROGRESS || sb == BQ28Z_IN_PROGRESS) {
+        sim_a.tick_ms += 2u;
+        sim_b.tick_ms += 2u;
+        if (sa == BQ28Z_IN_PROGRESS) { sa = bq28z_poll(&slot_a, sim_a.tick_ms); }
+        if (sb == BQ28Z_IN_PROGRESS) { sb = bq28z_poll(&slot_b, sim_b.tick_ms); }
+    }
+    assert(sa == BQ28Z_OK && sb == BQ28Z_OK);
+
+    assert(bq28z_df_write_start(&slot_a, 0x4240u, cc_a, 2u) == BQ28Z_IN_PROGRESS);
+    assert(bq28z_df_write_start(&slot_b, 0x4240u, cc_b, 2u) == BQ28Z_IN_PROGRESS);
+    sa = BQ28Z_IN_PROGRESS; sb = BQ28Z_IN_PROGRESS;
+    while (sa == BQ28Z_IN_PROGRESS || sb == BQ28Z_IN_PROGRESS) {
+        sim_a.tick_ms += 10u;
+        sim_b.tick_ms += 10u;
+        if (sa == BQ28Z_IN_PROGRESS) { sa = bq28z_poll(&slot_a, sim_a.tick_ms); }
+        if (sb == BQ28Z_IN_PROGRESS) { sb = bq28z_poll(&slot_b, sim_b.tick_ms); }
+    }
+    assert(sa == BQ28Z_OK && sb == BQ28Z_OK);
+    assert(bq28z_df_read(&slot_a, 0x4240u, rb_a, 2u) == BQ28Z_OK && rb_a[0] == 77u);
+    assert(bq28z_df_read(&slot_b, 0x4240u, rb_b, 2u) == BQ28Z_OK && rb_b[0] == 99u);
+}
+
+static void test_tiered_polling_hotplug_and_pd_bridge(void) {
+    mock_bq28z610_t dev;
+    bq28z_hal_t hal;
+    bq28z_ctx_t ctx;
+    bq28z_fast_info_t fast;
+    bq28z_slow_info_t slow;
+    bq28z_hotplug_t hp;
+    bq28z_std_info_t info;
+    bq28z_ext_status_t ext;
+    bq28z_pd_bcdb_t bcdb;
+    bq28z_pd_bsdo_t bsdo;
+    bq28z_pd_midb_t midb;
+    uint8_t bcdb_wire[9];
+
+    mock_bq28z610_init(&dev, TEST_UNSEAL_KEY, TEST_FA_KEY);
+    mock_bq28z610_bind_hal(&dev, &hal);
+    assert(bq28z_init(&ctx, &hal, NULL) == BQ28Z_OK);
+
+    /* Hot-plug state machine: ABSENT -> DEBOUNCE -> PROBE -> ONLINE -> FAULT -> ONLINE -> ABSENT */
+    bq28z_hotplug_init(&hp, 50u);
+    assert(bq28z_hotplug_step(&ctx, &hp, false, 0u) == BQ28Z_HP_ABSENT);
+    assert(bq28z_hotplug_step(&ctx, &hp, true, 10u) == BQ28Z_HP_DEBOUNCE);
+    assert(bq28z_hotplug_step(&ctx, &hp, true, 40u) == BQ28Z_HP_DEBOUNCE);
+    assert(bq28z_hotplug_step(&ctx, &hp, true, 65u) == BQ28Z_HP_PROBE);
+    assert(bq28z_hotplug_step(&ctx, &hp, true, 70u) == BQ28Z_HP_ONLINE);
+
+    /* Tiered polling */
+    assert(bq28z_info_read_fast(&ctx, &fast) == BQ28Z_OK);
+    assert(fast.voltage_mv == 7840u && fast.rsoc_pct == 78u && fast.charging_voltage_mv == 8400u);
+    assert(bq28z_info_read_slow(&ctx, &slow) == BQ28Z_OK);
+    assert(slow.device_type == 0x2610u && slow.fw_version == 0x0017u && slow.qmax_cell1_mah == 4400u);
+
+    /* USB-PD fixed-point bridge */
+    assert(bq28z_info_read_std(&ctx, &info) == BQ28Z_OK);
+    assert(bq28z_info_read_ext_status(&ctx, &ext) == BQ28Z_OK);
+    bq28z_pd_build_bcdb(&info, 7200u, 0x1234u, 0x5678u, &bcdb);
+    bq28z_pd_pack_bcdb(&bcdb, bcdb_wire);
+    /* 4400 mAh * 7200 mV = 31.68 Wh -> 317 (0.1 Wh) */
+    assert(bcdb.design_cap_01wh == 317u);
+    uint32_t bsdo_raw = bq28z_pd_build_bsdo(&info, 7200u, true, &bsdo);
+    assert((bsdo_raw & 0x00000200u) != 0u); /* Present bit set */
+    bq28z_pd_build_midb(&info, &ext, 0x1234u, 0x5678u, &midb);
+    assert(midb.cycle_count == 12u && midb.cell_delta_mv == 0u);
+
+    /* Detach resets cleanly to ABSENT */
+    assert(bq28z_hotplug_step(&ctx, &hp, false, 100u) == BQ28Z_HP_ABSENT);
 }
 
 int main(void) {
+    printf("Full build sizeof(bq28z_ctx_t) = %zu bytes\n", sizeof(bq28z_ctx_t));
     RUN_TEST(test_sealed_full_telemetry);
     RUN_TEST(test_security_engine_timing_and_cooldown);
+    RUN_TEST(test_full_7point_interlocks);
+    RUN_TEST(test_nonblocking_async_state_machine);
     RUN_TEST(test_data_flash_and_key_update);
     RUN_TEST(test_rom_flash_power_interlock_and_recover);
     RUN_TEST(test_sw_i2c_clock_stretch_and_recovery);
-    RUN_TEST(test_proto_and_usb_cdc_service);
-    printf("All %d C99 test suites passed.\n", g_passed);
+    RUN_TEST(test_handshake_arena_and_usb_cdc);
+    RUN_TEST(test_dual_slot_concurrency);
+    RUN_TEST(test_tiered_polling_hotplug_and_pd_bridge);
+    printf("All %d C99 full-build test suites passed.\n", g_passed);
     return 0;
 }

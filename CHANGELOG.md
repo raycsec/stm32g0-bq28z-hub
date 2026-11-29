@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.2.0] - 2026-11-29
+
+### Added
+- Feature gating via `BQ28Z_ENABLE_*` CMake options with a dedicated stripped
+  read-only build target verified in CI (`build_ro`, `-DBQ28Z_BUILD_TESTS=OFF`).
+- Dual-slot safety: two-phase `0x5AAF` IFIB commit, `BQ28Z_ENABLE_ROM_DUMP` /
+  `BQ28Z_ENABLE_ROM_FLASH` interlock checks, and abort/recover paths.
+- `examples/` — three compilable targets (`c_minimal_readonly`,
+  `c_unlock_df_edit`, `c_stm32g0b1_usb_hub`) plus a Rust SDK usage sample.
+- Public headers split into `include/bq28z/` (`bq28z_api.h`, `bq28z_config.h`,
+  `bq28z_endian.h`, `bq28z_interlock.h`, `bq28z_pd_bridge.h`), sources in `src/`,
+  STM32G0B1 port moved to `port/stm32g0b1/`.
+- Kept binary-wire simulator on Windows and POSIX (`host_sim` forces binary
+  stdio so `0x1A` in a payload is no longer treated as EOF).
+- Deployment-oriented README/README_CN rewrite.
+
+### Fixed
+- `-DNDEBUG` from Release builds silently disabled all `assert()`-based C99
+  tests; stripped from the test target so the suite always runs live.
+- `mock_bq28z610` was defined under `tests/c` only, breaking examples when
+  `-DBQ28Z_BUILD_TESTS=OFF`; hoisted to the root CMakeLists.
+- rustfmt/clippy `-D warnings` violations (`is_multiple_of`, identity `& 0xFF`,
+  `std::io::Error::other`).
+
 ## [0.1.0] - 2026-11-29
 
 ### Added

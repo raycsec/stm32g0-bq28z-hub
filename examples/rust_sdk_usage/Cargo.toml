@@ -1,0 +1,8 @@
+[package]
+name = "rust-sdk-usage"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+bq28z-core = { path = "../../client/crates/bq28z-core", features = ["serial"] }

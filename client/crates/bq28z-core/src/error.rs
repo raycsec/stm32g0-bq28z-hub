@@ -53,8 +53,11 @@ impl Error {
             -10 => "power rail unsafe",
             -11 => "invalid state machine transition",
             -12 => "address or length out of range",
-            -13 => "unsupported operation",
+            -13 => "unsupported operation (disabled at compile time)",
             -14 => "aborted",
+            -15 => "hardware/environment interlock rejected",
+            -16 => "non-blocking state machine busy",
+            -17 => "no active handshake session",
             _ => "unknown device error",
         };
         Err(Error::Device { code, meaning })

@@ -1,7 +1,7 @@
 #ifndef MOCK_BQ28Z610_H
 #define MOCK_BQ28Z610_H
 
-#include "bq28z.h"
+#include "bq28z/bq28z.h"
 
 typedef struct {
     uint8_t           df[8192];
@@ -24,7 +24,10 @@ typedef struct {
     uint8_t           mac_staged_data[32];
     size_t            mac_staged_len;
     uint32_t          tick_ms;
+    uint16_t          sim_temp_01k;
+    int16_t           sim_current_ma;
     bool              power_safe;
+    bool              bus_healthy;
     bool              inject_bus_fault_once;
     uint32_t          inject_inter_word_delay_ms;
     bool              use_legacy_seal_only;
@@ -33,6 +36,7 @@ typedef struct {
     uint32_t          pf_clear_count;
     uint32_t          fet_ctrl_count;
     uint32_t          gauge_en_count;
+    uint32_t          yield_count;
     bool              pres_asserted_low;
 } mock_bq28z610_t;
 

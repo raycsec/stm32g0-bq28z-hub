@@ -13,6 +13,14 @@ pub struct PingResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct HandshakeResponse {
+    pub compiled_caps: u32,
+    pub active_caps: u32,
+    pub negotiated_max_payload: u16,
+    pub arena_bytes_claimed: u16,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct StdInfo {
     pub at_rate_ma: i16,
     pub at_rate_tte_min: u16,
@@ -172,6 +180,27 @@ impl<T: Transport> Bq28zClient<T> {
         })
     }
 
+    pub fn handshake(&mut self, wanted_caps: u32, max_payload: u16) -> Result<HandshakeResponse> {
+        let mut req = Vec::with_capacity(6);
+        req.extend_from_slice(&wanted_caps.to_le_bytes());
+        req.extend_from_slice(&max_payload.to_le_bytes());
+        let d = self.exchange(Command::Handshake, &req)?;
+        if d.len() < 12 {
+            return Err(Error::Protocol("short HANDSHAKE response".into()));
+        }
+        Ok(HandshakeResponse {
+            compiled_caps: rd_u32(&d, 0),
+            active_caps: rd_u32(&d, 4),
+            negotiated_max_payload: rd_u16(&d, 8),
+            arena_bytes_claimed: rd_u16(&d, 10),
+        })
+    }
+
+    pub fn disconnect(&mut self) -> Result<()> {
+        self.exchange(Command::Disconnect, &[])?;
+        Ok(())
+    }
+
     pub fn get_info(&mut self) -> Result<StdInfo> {
         let d = self.exchange(Command::GetInfo, &[])?;
         if d.len() < 46 {
@@ -284,6 +313,7 @@ impl<T: Transport> Bq28zClient<T> {
         Ok(out)
     }
 
+    #[cfg(feature = "df-write")]
     pub fn write_df(&mut self, addr: u16, data: &[u8]) -> Result<()> {
         let mut off = 0usize;
         while off < data.len() {
@@ -297,6 +327,7 @@ impl<T: Transport> Bq28zClient<T> {
         Ok(())
     }
 
+    #[cfg(feature = "df-write")]
     pub fn set_param(&mut self, param_name: &str, value: i32) -> Result<()> {
         let spec = self
             .profile
@@ -315,6 +346,7 @@ impl<T: Transport> Bq28zClient<T> {
         Ok(d.first().copied().unwrap_or(0) != 0)
     }
 
+    #[cfg(feature = "rom-ops")]
     pub fn dump_srec<F>(&mut self, mut on_progress: F) -> Result<SrecImage>
     where
         F: FnMut(usize, usize),
@@ -354,6 +386,7 @@ impl<T: Transport> Bq28zClient<T> {
         Ok(img)
     }
 
+    #[cfg(feature = "rom-ops")]
     pub fn flash_srec<F>(
         &mut self,
         image: &SrecImage,
@@ -394,5 +427,43 @@ impl<T: Transport> Bq28zClient<T> {
 
         self.exchange(Command::RomFlashEnd, &[u8::from(exit_to_fw)])?;
         Ok(())
+    }
+
+    pub fn read_voltage_mv(&mut self) -> Result<u16> {
+        Ok(self.get_info()?.voltage_mv)
+    }
+
+    pub fn read_current_ma(&mut self) -> Result<i16> {
+        Ok(self.get_info()?.current_ma)
+    }
+
+    pub fn read_rsoc_pct(&mut self) -> Result<u16> {
+        Ok(self.get_info()?.rsoc_pct)
+    }
+
+    pub fn read_cycle_count(&mut self) -> Result<u16> {
+        let b = self.read_df(0x4240, 2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    #[cfg(feature = "df-write")]
+    pub fn write_cycle_count(&mut self, cycles: u16) -> Result<()> {
+        self.set_param("cycle_count", cycles as i32)
+    }
+
+    #[cfg(feature = "df-write")]
+    pub fn write_qmax_cells_mah(&mut self, qmax1: i16, qmax2: i16) -> Result<()> {
+        self.set_param("qmax_cell1", qmax1 as i32)?;
+        self.set_param("qmax_cell2", qmax2 as i32)
+    }
+
+    #[cfg(feature = "df-write")]
+    pub fn write_design_capacity_mah(&mut self, mah: i16) -> Result<()> {
+        self.set_param("design_capacity_mah", mah as i32)
+    }
+
+    #[cfg(feature = "df-write")]
+    pub fn write_charge_voltage_mv(&mut self, mv: i16) -> Result<()> {
+        self.set_param("chg_voltage_std_mv", mv as i32)
     }
 }

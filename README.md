@@ -1,104 +1,180 @@
 # stm32g0-bq28z-hub
 
+Non-blocking ISO C99 library (`libbq28z`), STM32G0B1 port (`port/stm32g0b1`), and Rust client (`bq28z-core` / `bq28z-cli`) for TI `bq28z610` Firmware `v0.17` (Build 22) over I2C and USB CDC.
+
+[![CI](https://github.com/raycsec/stm32g0-bq28z-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/raycsec/stm32g0-bq28z-hub/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 [English](README.md) | [简体中文](README_CN.md)
 
-[![CI](https://github.com/example/stm32g0-bq28z-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/example/stm32g0-bq28z-hub/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![C99](https://img.shields.io/badge/Embedded-ISO%20C99-00599C.svg)](firmware/libbq28z)
-[![Rust](https://img.shields.io/badge/Host-Rust%202021-DEA584.svg)](client)
+## Implemented Features
 
-Production-grade, clean-room, dual-end embedded **C99** + **Rust** library and STM32G0B1 USB CDC hub for Texas Instruments battery fuel gauges, featuring **first-class verified support for `bq28z610` Firmware `v0.17` (Build 22)** and a profile-driven multi-chip architecture for extensible gauge communication, SREC analysis, and FlashStream conversion.
+| Function | Compile Flag | Required Gauge State | Details |
+|---|---|---|---|
+| Standard telemetry (`0x02..0x3D`), fast/slow tiered polling, hot-plug state machine, USB-PD `BCDB`/`BSDO`/`MIDB` bridge | Always compiled (`BQ28Z_ENABLE_INFO=1`) | `SEALED` | Single-item getters in `include/bq28z/bq28z_api.h` |
+| Extended MAC (`DAStatus1/2`, `ITStatus`, Safety/PF, strings) | `BQ28Z_ENABLE_EXT_STATUS` | `SEALED` | Cell 1/2 V/I/T, DOD0, QMax |
+| Two-stage unlock (`UNSEAL` + `FULL_ACCESS`), `SEAL`, `RESET`, `PF_CLEAR`, `FET_CONTROL`, `GAUGE_EN` | `BQ28Z_ENABLE_SECURITY` | `SEALED` -> `FULL_ACCESS` | `< 4000 ms` inter-word window, `4500 ms` fail cooldown, `0x0040`/`0x0030` Seal |
+| Data Flash read & parameter getters | `BQ28Z_ENABLE_DF_READ` | `SEALED` / `UNSEALED` | 32 B chunked MAC reads (`0x3E`) |
+| Data Flash write, parameter setters & key update (`0x0035`) | `BQ28Z_ENABLE_DF_WRITE` | `UNSEALED` / `FULL_ACCESS` | `0x60`/`0x61` checksum + 100 ms commit + read-back verify |
+| ROM Mode (`0x0B`) raw flash streaming dump | `BQ28Z_ENABLE_ROM_DUMP` | `FULL_ACCESS` | Callback streaming across DF/IF/IFIB |
+| ROM Mode (`0x0B`) erase, row write & `.srec` flash | `BQ28Z_ENABLE_ROM_FLASH` | `FULL_ACCESS` | Two-phase `0x5AAF` IFIB commit + `power_is_safe()` |
+| STM32G0B1 Hardware I2C (DMA) / Software Bit-Bang I2C | `BQ28Z_ENABLE_I2C_HW` / `BQ28Z_ENABLE_I2C_SW` | N/A | 100 kHz, Clock Stretching, 9-clock bus recovery |
+| USB CDC binary wire protocol & STM32G0B1 HW CRC | `BQ28Z_ENABLE_USB_PROTO` / `BQ28Z_USE_HW_CRC` | N/A | `SOF \| VER \| CMD \| SEQ \| LEN \| PAYLOAD \| CRC16` |
 
-## Architecture Overview
-
-- **Zero Raw I2C Passthrough**: Every SMBus/I2C transaction, MAC checksum (`0x3E`/`0x60`/`0x61`), two-stage unlock timing window (`< 4 s`), and ROM mode sequence executes natively inside `libbq28z` on STM32G0B1.
-- **Dynamic SREC & FlashStream Engine in Rust**: `bq28z-core` handles generic Motorola S-record (`S0/S1/S2/S3/S7/S8/S9`) parsing, encoding, region analysis, FlashStream (`.bq.fs`/`.df.fs`) parsing/generation, and profile-driven chunking; the MCU streams raw binary blocks only.
-- **Ultra-Low-Overhead Cortex-M0+ C99**: Zero `malloc`/`free`, pure fixed-point integer telemetry (mV, mA, 0.1 K, mAh, cWh), zero-copy streaming callbacks, static ring buffers, and deterministic state machines.
-- **Extensible Multi-Chip Registry**: Chip registers, Data Flash offsets, and ROM geometry are abstracted behind `bq28z_chip_profile_t` (C) and `chip_profiles.json` (Rust).
-
-## Repository Layout
+## Directory Layout
 
 ```text
 .
 ├── CMakeLists.txt
-├── firmware/
-│   ├── libbq28z/          # Hardware-agnostic ISO C99 library (bq28z::core)
-│   ├── libbq28z_proto/    # Compact CRC16-CCITT binary wire protocol (bq28z::proto)
-│   └── port_stm32g0b1/    # STM32G0B1 HW I2C + SW Bit-Bang I2C + Crystal-less USB CDC
-├── client/
-│   ├── Cargo.toml
-│   └── crates/
-│       ├── bq28z-core/    # Reusable Rust library (Transport, SREC, FlashStream, Profile, Client)
-│       └── bq28z-cli/     # CLI built strictly on bq28z-core
-├── tests/
-│   ├── c/                 # Mock bq28z610 v0.17 simulator, C99 unit tests, bq28z_host_sim
-│   └── e2e_wire_test.py   # Binary wire-protocol E2E harness
-└── docs/
-    ├── usb_protocol.md
-    └── rom_protocol.md
+├── include/bq28z/          # Public C99 headers (bq28z.h, bq28z_api.h, bq28z_pd_bridge.h, ...)
+├── src/                    # C99 library sources + src/internal/ private headers
+├── port/stm32g0b1/         # STM32G0B1 DMA I2C, SW bit-bang I2C, HSI48+CRS USB CDC
+├── client/crates/
+│   ├── bq28z-core/         # Rust library (Transport, SREC, FlashStream, ProfileRegistry, Client)
+│   └── bq28z-cli/          # Rust CLI binary
+├── examples/               # 4 compilable C99 & Rust examples
+├── tests/                  # Mock bq28z610 simulator, C99 unit tests, wire E2E script
+└── docs/                   # usb_protocol.md, rom_protocol.md
 ```
 
-## STM32G0B1 Hardware Wiring & Configuration
+## Compile-Time Configuration & `#error` Rules
 
-| Signal | STM32G0B1 Pin (Default) | Notes |
+Set via `include/bq28z/bq28z_config.h`, CMake `-DBQ28Z_ENABLE_*=ON|OFF`, or compiler `-D` flags:
+
+| Flag | Default | Disabled (`0`/`OFF`) Behavior |
 |---|---|---|
-| `I2C1_SCL` | `PB6` (Open-Drain + Pull-up) | 100 kHz (`I2C_TIMINGR = 0xB0420F13` @ 48 MHz), `I2C_NOSTRETCH_DISABLE`, timeout >= 500 ms |
-| `I2C1_SDA` | `PB7` (Open-Drain + Pull-up) | Supports compile-time switch to SW Bit-Bang (`-DBQ28Z_USE_SW_I2C=1`) with clock stretching |
-| `USB_DM / DP` | `PA11 / PA12` | Internal `USB_DRD_FS` PHY, crystal-less `HSI48` trimmed via `CRS` (USB SOF). On 32-pin packages, set `STM32G0_REMAP_PA11_PA12` per pinout |
-| `PRES` | `PB0` (`GPIO_MODE_OUTPUT_OD`) | Host-side open-drain pack wake control (note: `bq28z610` itself has no PRES pin; released Hi-Z during flash) |
-| `PWR_GOOD` | `PB1` (Input) | Power-rail monitor gating DF/ROM erase and write operations |
+| `BQ28Z_ENABLE_EXT_STATUS` | `ON` | Omits `bq28z_info_read_ext_status()` and `bq28z_get_cell_voltages_mv()` |
+| `BQ28Z_ENABLE_SECURITY` | `ON` | Excludes `src/bq28z_sec.c` and security union member |
+| `BQ28Z_ENABLE_DF_READ` | `ON` | Omits Data Flash read and getter functions |
+| `BQ28Z_ENABLE_DF_WRITE` | `ON` | Omits Data Flash write, setter, and key-update functions |
+| `BQ28Z_ENABLE_ROM_DUMP` | `ON` | Omits ROM Mode dump functions |
+| `BQ28Z_ENABLE_ROM_FLASH` | `ON` | Omits ROM Mode erase/write/commit functions |
+| `BQ28Z_ENABLE_USB_PROTO` | `ON` | Excludes `src/bq28z_proto.c` and `usb_cdc_service.c` |
+| `BQ28Z_ENABLE_I2C_HW` | `ON` | Excludes `port/stm32g0b1/src/i2c_hw_stm32g0.c` |
+| `BQ28Z_ENABLE_I2C_SW` | `ON` | Excludes `port/stm32g0b1/src/i2c_sw_bitbang.c` |
+| `BQ28Z_USE_HW_CRC` | `OFF` (`1` on `STM32G0B1xx`) | Uses 32 B nibble-table CRC16-CCITT instead of STM32G0B1 `CRC` peripheral |
 
-## Quick Start
+Compile-time `#error` checks:
+- `(BQ28Z_ENABLE_DF_WRITE || BQ28Z_ENABLE_ROM_DUMP || BQ28Z_ENABLE_ROM_FLASH) && !BQ28Z_ENABLE_SECURITY` fails compilation.
+- `defined(BQ28Z_PORT_STM32G0B1) && !BQ28Z_ENABLE_I2C_HW && !BQ28Z_ENABLE_I2C_SW` fails compilation.
 
-### 1. Build & Test C99 Libraries + Mock Simulator
+Measured object footprint (`gcc 12.2.0`, `-std=c99 -Os -ffunction-sections -fdata-sections`, `.bss = 0 B` in all profiles):
+- Minimal Read-Only (`INFO=1` only): `.text = 5,770 B`, `sizeof(bq28z_ctx_t) = 232 B` (64-bit) / ~148 B (32-bit M0+).
+- Telemetry + Unlock + DF R/W (no ROM/USB): `.text = 12,713 B`, `sizeof(bq28z_ctx_t) = 240 B`.
+- Full Features + USB CDC + SW I2C: `.text = 22,818 B`, `sizeof(bq28z_ctx_t) = 248 B`.
+
+## Integration
+
+### CMake (`add_subdirectory`)
+```cmake
+set(BQ28Z_ENABLE_ROM_DUMP  OFF CACHE BOOL "" FORCE)
+set(BQ28Z_ENABLE_ROM_FLASH OFF CACHE BOOL "" FORCE)
+add_subdirectory(external/stm32g0-bq28z-hub)
+target_link_libraries(app PRIVATE bq28z::core)
+```
+
+### STM32CubeIDE / Makefile
+1. Add include paths: `include`, `src` (internal), and `port/stm32g0b1/include`.
+2. Compile base sources: `src/bq28z_profile.c`, `src/bq28z_core.c`, `src/bq28z_interlock.c`, `src/bq28z_info.c`, `src/bq28z_api.c`.
+3. Add optional sources matching enabled flags: `src/bq28z_sec.c`, `src/bq28z_df.c`, `src/bq28z_rom.c`, `src/bq28z_proto.c`.
+4. Pass `-std=c99 -ffunction-sections -fdata-sections` and linker flag `-Wl,--gc-sections`.
+
+### Implementing `bq28z_hal_t` (HW DMA I2C vs SW Bit-Bang I2C)
+```c
+bq28z_hal_t hal = {0};
+#if USE_SW_BITBANG
+bq28z_sw_i2c_init(&sw_bus, &gpio_ops, 5u, 500000u);
+hal.i2c_write = bq28z_sw_i2c_write;
+hal.i2c_read = bq28z_sw_i2c_read;
+hal.i2c_write_read = bq28z_sw_i2c_write_read;
+hal.i2c_bus_recover = bq28z_sw_i2c_recover;
+hal.user_ctx = &sw_bus;
+#else
+bq28z_hw_i2c_init(&hw_bus);
+hal.i2c_write = bq28z_hw_i2c_write;
+hal.i2c_read = bq28z_hw_i2c_read;
+hal.i2c_write_read = bq28z_hw_i2c_write_read;
+hal.i2c_poll = bq28z_hw_i2c_poll;
+hal.i2c_bus_recover = bq28z_hw_i2c_recover;
+hal.user_ctx = &hw_bus;
+#endif
+hal.get_tick_ms = my_get_tick_ms;
+hal.power_is_safe = my_power_is_safe;
+bq28z_init(&gauge, &hal, bq28z_profile_bq28z610_v017());
+```
+
+### Rust (`bq28z-core` in `Cargo.toml`)
+```toml
+[dependencies]
+bq28z-core = { path = "../stm32g0-bq28z-hub/client/crates/bq28z-core" }
+```
+
+## Usage & Examples
+
+- `examples/c_minimal_readonly/main.c`: `SEALED` telemetry with all optional flags disabled.
+- `examples/c_unlock_df_edit/main.c`: Non-blocking two-stage unlock, Data Flash read/write/verify, and `Seal`.
+- `examples/c_stm32g0b1_usb_hub/main.c`: STM32G0B1 USB CDC hub binding `libbq28z` + `libbq28z_proto` + handshake arena + `power_is_safe()`.
+- `examples/rust_sdk_usage/src/main.rs`: `bq28z-core` handshake, telemetry, unlock, `dump_srec`, and `flash_srec`.
+
+### Non-Blocking `bq28z_poll()` Loop
+```c
+bq28z_info_read_std_start(&gauge, &info);
+for (;;) {
+    usb_cdc_service_poll(&cdc_svc);
+    bq28z_status_t st = bq28z_poll(&gauge, HAL_GetTick());
+    if (st != BQ28Z_IN_PROGRESS) { break; }
+}
+```
+
+### Rust CLI Commands (`bq28z-cli`)
+```bash
+bq28z-cli ports
+bq28z-cli -p /dev/ttyACM0 info
+bq28z-cli -p /dev/ttyACM0 status
+bq28z-cli -p /dev/ttyACM0 unlock --unseal 0x12345678 --full-access 0x9ABCDEF0
+bq28z-cli -p /dev/ttyACM0 read-df --addr 0x4240 --len 2
+bq28z-cli -p /dev/ttyACM0 write-df --addr 0x4240 --hex 0000
+bq28z-cli -p /dev/ttyACM0 set-param --name cycle_count --value 0
+bq28z-cli -p /dev/ttyACM0 dump-srec -o backup.srec
+bq28z-cli -p /dev/ttyACM0 flash-srec -i firmware.srec
+bq28z-cli analyze-srec -i firmware.srec
+bq28z-cli srec-to-fs --profile bq28z610_v0_17 -i firmware.srec -o firmware.bq.fs
+```
+
+### Adding a New Chip Profile
+- C99: Define `static const bq28z_chip_profile_t my_chip = { ... };`, register into a caller-owned `bq28z_profile_registry_t` via `bq28z_profile_register(&reg, &my_chip)`, and look up with `bq28z_profile_find(&reg, device_type, fw_version)`.
+- Rust: Add an entry to `chip_profiles.json` and pass `--profiles-file` / `--profile <id>`.
+
+## STM32G0B1 Wiring & Precautions
+
+| Signal | STM32G0B1 Pin | Hardware Requirement |
+|---|---|---|
+| `SCL` | `PB10` (`I2C2`) / `PB6` (`I2C1`) | 4.7 kOhm pull-up to 3.3 V; 100 kHz (`I2C_TIMINGR = 0xB0420F13` @ 48 MHz) |
+| `SDA` | `PB11` (`I2C2`) / `PB7` (`I2C1`) | 4.7 kOhm pull-up to 3.3 V; `I2C_NOSTRETCH_DISABLE`, timeout `>= 500 ms` |
+| `GND` | `VSS` | Common ground with battery `P-` / `PACK-` |
+| `PRES` | `PB0` (`OUTPUT_OD`) | 1 kOhm series resistor to pack wake pin (`bq28z610` itself has no PRES pin); release Hi-Z during flash |
+| `PWR_GOOD` | `PB1` (Input) | Active-high rail monitor gating DF/ROM writes |
+| `USB_DM / DP` | `PA11 / PA12` | `USB_DRD_FS` with crystal-less `HSI48` + `CRS` (USB SOF); verify `STM32G0_REMAP_PA11_PA12` on 32-pin packages |
+
+Precautions:
+1. Do not connect programmer or MCU `3.3 V`/`5 V` pins to battery `P+`/`PACK+`. Connect only `GND`, `SDA`, `SCL`, and optional `PRES` (via 1 kOhm).
+2. Keep `I2C_NOSTRETCH_DISABLE` and timeout `>= 500 ms`. Call `bq28z_bus_recover()` (9 open-drain SCL pulses + STOP) if SDA locks low.
+3. `bq28z_rom_flash_write()` holds back IFIB `0x0000..0x0001` as `0xFF 0xFF` until `bq28z_rom_flash_end()` writes `0x5AAF`. If power drops prior to commit, the gauge stays at ROM address `0x0B` for recovery via `bq28z_rom_recover()` or re-flashing.
+4. Pass Unseal and Full Access keys at runtime only; do not commit OEM keys or vendor files.
+
+## Build, Test & License
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
-```
+python3 tests/e2e_wire_test.py --sim build/tests/c/bq28z_host_sim
 
-### 2. Build & Test Rust Workspace (with C↔Rust E2E)
-
-```bash
 cd client
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 BQ28Z_HOST_SIM_BIN=../build/tests/c/bq28z_host_sim cargo test --workspace
+cd ../examples/rust_sdk_usage && cargo check
 ```
 
-### 3. CLI Usage Examples
-
-```bash
-# List available serial ports
-bq28z-cli ports
-
-# Read full unauthenticated (SEALED) standard telemetry & extended MAC status
-bq28z-cli -p /dev/ttyACM0 info
-bq28z-cli -p /dev/ttyACM0 status
-
-# Two-stage custom unlock (user-supplied runtime keys only)
-bq28z-cli -p /dev/ttyACM0 unlock --unseal 0x12345678 --full-access 0x9ABCDEF0
-
-# Read/write Data Flash & update typed bq28z610 v0.17 parameters
-bq28z-cli -p /dev/ttyACM0 read-df --addr 0x4240 --len 2
-bq28z-cli -p /dev/ttyACM0 set-param --name cycle_count --value 0
-
-# Dump & flash arbitrary .srec images
-bq28z-cli -p /dev/ttyACM0 dump-srec -o backup.srec
-bq28z-cli -p /dev/ttyACM0 flash-srec -i firmware.srec
-
-# Offline multi-gauge SREC analysis & FlashStream conversion
-bq28z-cli analyze-srec -i firmware.srec
-bq28z-cli srec-to-fs --profile bq28z610_v0_17 -i firmware.srec -o firmware.bq.fs
-```
-
-## Battery Flashing Safety Notes
-
-1. **Stable Power Rails**: `libbq28z` checks `power_is_safe()` before every Data Flash write and every ROM erase/program row. Always supply a stable bench power source (3.3 V MCU + valid 2S pack/supply rail) before flashing.
-2. **Fail-Safe Two-Phase Commit**: During ROM flashing, IFIB bytes `0x0000..0x0001` (valid firmware signature `0x5AAF`) are held back as `0xFF 0xFF` until all DF/IF/IFIB blocks succeed. If power drops or a transfer aborts, the library refuses to issue `0x08` so the gauge remains safely recoverable in ROM mode (`0x0B`).
-3. **No Hardcoded Keys**: Unlock keys are never embedded in firmware or CLI binaries; always supply keys at runtime.
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+MIT License — see [LICENSE](LICENSE).

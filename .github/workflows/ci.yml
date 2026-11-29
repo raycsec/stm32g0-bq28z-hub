@@ -11,19 +11,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure & Build C99 Libraries and Simulator
+      - name: Configure & Build C99 Full Libraries and Simulator
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel
 
-      - name: Run C99 Unit Tests (CTest)
+      - name: Run C99 Full Unit Tests (CTest)
         run: ctest --test-dir build --output-on-failure
+
+      - name: Verify Minimal Read-Only Feature-Stripped Build
+        run: |
+          cmake -B build_ro -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DBQ28Z_ENABLE_EXT_STATUS=OFF -DBQ28Z_ENABLE_SECURITY=OFF \
+            -DBQ28Z_ENABLE_DF_READ=OFF -DBQ28Z_ENABLE_DF_WRITE=OFF \
+            -DBQ28Z_ENABLE_ROM_DUMP=OFF -DBQ28Z_ENABLE_ROM_FLASH=OFF \
+            -DBQ28Z_BUILD_TESTS=OFF
+          cmake --build build_ro --parallel
 
       - name: Run Python Binary Wire E2E Verification
         run: python3 tests/e2e_wire_test.py --sim build/tests/c/bq28z_host_sim
-
-      - name: Install Linux system deps for serialport (libudev)
-        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable

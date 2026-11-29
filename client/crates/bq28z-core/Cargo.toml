@@ -6,8 +6,12 @@ license.workspace = true
 description = "Reusable protocol, SREC/FlashStream, and client library for TI bq28z610 v0.17 and extensible battery fuel gauges"
 
 [features]
-default = ["serial"]
+default = ["serial", "srec", "flashstream", "df-write", "rom-ops"]
 serial = ["dep:serialport"]
+srec = []
+flashstream = ["srec"]
+df-write = []
+rom-ops = ["srec"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

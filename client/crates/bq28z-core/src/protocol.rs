@@ -25,6 +25,8 @@ pub enum Command {
     RomFlashEnd = 0x0D,
     RomAbort = 0x0E,
     BusRecover = 0x0F,
+    Handshake = 0x10,
+    Disconnect = 0x11,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
