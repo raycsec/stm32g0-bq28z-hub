@@ -3,6 +3,10 @@
 
 #include "bq28z/bq28z.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct {
     uint8_t           df[8192];
     uint8_t           if_mem[57344];
@@ -42,5 +46,9 @@ typedef struct {
 
 void mock_bq28z610_init(mock_bq28z610_t *dev, uint32_t unseal_key, uint32_t full_access_key);
 void mock_bq28z610_bind_hal(mock_bq28z610_t *dev, bq28z_hal_t *hal_out);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

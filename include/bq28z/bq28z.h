@@ -100,6 +100,7 @@ typedef struct bq28z_ctx_s {
     uint32_t                    scratch_aligned[BQ28Z_SCRATCH_SIZE / 4u];
 #if BQ28Z_ENABLE_ROM_FLASH
     uint32_t                    rom_bytes_written;
+    uint8_t                     rom_regions_erased_mask;
     uint8_t                     rom_regions_written_mask;
     uint8_t                     rom_ifib_sig[2];
     bool                        rom_ifib_sig_pending;
@@ -113,6 +114,7 @@ typedef struct bq28z_ctx_s {
     uint8_t                     mode_tag;
     uint8_t                     async_op;
     uint8_t                     async_step;
+    uint8_t                     cb_suppress;
     bool                        bus_busy;
 } bq28z_ctx_t;
 
@@ -124,7 +126,7 @@ uint32_t bq28z_get_compiled_caps(void);
 bq28z_status_t bq28z_init(bq28z_ctx_t *ctx, const bq28z_hal_t *hal,
                           const bq28z_chip_profile_t *profile);
 
-/* 100% non-blocking event/tick-driven state machine (never calls delay_ms) */
+/* Tick-driven state machine (never calls delay_ms; write/ROM *_start runs pre-flight interlock/ROM-entry before returning BQ28Z_IN_PROGRESS) */
 bq28z_status_t bq28z_poll(bq28z_ctx_t *ctx, uint32_t now_ms);
 bq28z_status_t bq28z_task_step(bq28z_ctx_t *ctx);
 bool bq28z_task_is_busy(const bq28z_ctx_t *ctx);

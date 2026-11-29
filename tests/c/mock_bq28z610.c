@@ -278,19 +278,26 @@ static bq28z_status_t mock_i2c_write(void *u, uint8_t addr7, const uint8_t *tx, 
             if (dev->rom_bank == 0x00B8u) { memset(dev->ifib, 0xFF, sizeof(dev->ifib)); }
         } else if (op == 0x0Fu && len >= 4u) {
             uint8_t cnt = tx[1];
-            uint16_t addr = rd16_le(&tx[2]);
-            size_t dlen = (size_t)(cnt - 2u);
-            if (addr >= 0x4000u && (size_t)(addr - 0x4000u) + dlen <= sizeof(dev->df)) {
-                memcpy(&dev->df[addr - 0x4000u], &tx[4], dlen);
+            if (cnt >= 2u) {
+                uint16_t addr = rd16_le(&tx[2]);
+                size_t dlen = (size_t)(cnt - 2u);
+                if (4u + dlen <= len && addr >= 0x4000u &&
+                    (size_t)(addr - 0x4000u) + dlen <= sizeof(dev->df)) {
+                    memcpy(&dev->df[addr - 0x4000u], &tx[4], dlen);
+                }
             }
         } else if (op == 0x05u && len >= 4u) {
             uint8_t cnt = tx[1];
-            uint16_t off = rd16_le(&tx[2]);
-            size_t dlen = (size_t)(cnt - 2u);
-            if (dev->rom_bank == 0x00B8u) {
-                if ((size_t)off + dlen <= sizeof(dev->ifib)) { memcpy(&dev->ifib[off], &tx[4], dlen); }
-            } else {
-                if ((size_t)off + dlen <= sizeof(dev->if_mem)) { memcpy(&dev->if_mem[off], &tx[4], dlen); }
+            if (cnt >= 2u) {
+                uint16_t off = rd16_le(&tx[2]);
+                size_t dlen = (size_t)(cnt - 2u);
+                if (4u + dlen <= len) {
+                    if (dev->rom_bank == 0x00B8u) {
+                        if ((size_t)off + dlen <= sizeof(dev->ifib)) { memcpy(&dev->ifib[off], &tx[4], dlen); }
+                    } else {
+                        if ((size_t)off + dlen <= sizeof(dev->if_mem)) { memcpy(&dev->if_mem[off], &tx[4], dlen); }
+                    }
+                }
             }
         } else if (op == 0x08u) {
             if (dev->ifib[0] == 0xAFu && dev->ifib[1] == 0x5Au) { dev->in_rom = false; }

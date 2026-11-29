@@ -44,20 +44,20 @@ typedef struct {
 } bq28z_proto_frame_t;
 
 typedef struct {
-    uint8_t  state;
     uint16_t idx;
     uint16_t expected_len;
+    uint8_t  state;
     uint8_t  raw[BQ28Z_PROTO_MAX_FRAME];
 } bq28z_proto_parser_t;
 
 /* Handshake-activated session: zero working arena claimed until HANDSHAKE succeeds */
 typedef struct {
-    bool     active;
-    uint32_t negotiated_caps;
-    uint16_t negotiated_max_payload;
     uint8_t *shared_arena;
     size_t   arena_cap;
     size_t   arena_claimed;
+    uint32_t negotiated_caps;
+    uint16_t negotiated_max_payload;
+    bool     active;
 } bq28z_proto_session_t;
 
 uint16_t bq28z_proto_crc16(const uint8_t *data, size_t len);

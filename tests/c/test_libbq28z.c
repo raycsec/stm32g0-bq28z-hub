@@ -329,18 +329,27 @@ static void test_handshake_arena_and_usb_cdc(void) {
     usb_cdc_service_rx_isr(&svc, req_buf, n);
     usb_cdc_service_poll(&svc);
     bq28z_proto_parser_init(&rp);
-    for (size_t i = 0u; i < cap.len; ++i) { (void)bq28z_proto_parser_feed(&rp, cap.tx[i], &rf); }
+    bool parsed_no_sess = false;
+    for (size_t i = 0u; i < cap.len; ++i) {
+        if (bq28z_proto_parser_feed(&rp, cap.tx[i], &rf)) {
+            parsed_no_sess = true;
+            break;
+        }
+    }
+    assert(parsed_no_sess && rf.len >= 2u);
     assert((int16_t)((uint16_t)rf.payload[0] | ((uint16_t)rf.payload[1] << 8u)) == BQ28Z_ERR_NO_SESSION);
 
     /* HANDSHAKE for INFO-only claims only 64 B of shared arena (not 320 B!) */
     uint8_t hs_pay[6] = { 0x01u, 0x00u, 0x00u, 0x00u, 0x40u, 0x01u };
     n = bq28z_proto_encode(BQ28Z_CMD_HANDSHAKE, 2u, hs_pay, sizeof(hs_pay), req_buf, sizeof(req_buf));
+    cap.len = 0u;
     usb_cdc_service_rx_isr(&svc, req_buf, n);
     usb_cdc_service_poll(&svc);
     assert(sess.active && sess.arena_claimed == 64u);
 
     /* DISCONNECT releases & zeroes arena back to 0 B */
     n = bq28z_proto_encode(BQ28Z_CMD_DISCONNECT, 3u, NULL, 0u, req_buf, sizeof(req_buf));
+    cap.len = 0u;
     usb_cdc_service_rx_isr(&svc, req_buf, n);
     usb_cdc_service_poll(&svc);
     assert(!sess.active && sess.arena_claimed == 0u);
@@ -450,6 +459,118 @@ static void test_tiered_polling_hotplug_and_pd_bridge(void) {
     assert(bq28z_hotplug_step(&ctx, &hp, false, 100u) == BQ28Z_HP_ABSENT);
 }
 
+
+static size_t g_busy_tx_calls = 0u;
+static size_t g_busy_tx_sent = 0u;
+static size_t busy_once_tx(void *io_ctx, const uint8_t *data, size_t len) {
+    (void)io_ctx;
+    (void)data;
+    g_busy_tx_calls += 1u;
+    if (g_busy_tx_calls == 1u) {
+        return 0u; /* Simulate USBD_BUSY on first attempt */
+    }
+    g_busy_tx_sent = len;
+    return len;
+}
+
+static void test_adversarial_hardening_regressions(void) {
+    mock_bq28z610_t dev;
+    bq28z_hal_t hal;
+    bq28z_ctx_t ctx;
+    bq28z_std_info_t info;
+    uint8_t buf[64] = {0};
+
+    mock_bq28z610_init(&dev, TEST_UNSEAL_KEY, TEST_FA_KEY);
+    mock_bq28z610_bind_hal(&dev, &hal);
+    assert(bq28z_init(&ctx, &hal, NULL) == BQ28Z_OK);
+
+    /* 1. Register 0x14/0x15/0x16 alignment check */
+    assert(bq28z_info_read_std(&ctx, &info) == BQ28Z_OK);
+    assert(info.charging_current_ma == 2000u);
+    assert(info.charging_voltage_mv == 8400u);
+    assert(info.avg_tte_min == 396u);
+
+    /* 2. Fail-closed interlock when gauge does not ACK on 0x55 */
+    dev.in_rom = true;
+    uint32_t ilock = bq28z_interlock_check(&ctx, BQ28Z_OP_CLASS_DF_WRITE, true, NULL);
+    assert((ilock & BQ28Z_ILOCK_BUS_FAULT) != 0u);
+    assert((ilock & BQ28Z_ILOCK_SEC_INSUFFICIENT) != 0u);
+    dev.in_rom = false;
+
+    /* 3. Integer wrap-around bounds rejection */
+    assert(bq28z_df_read(&ctx, 0x4000u, buf, (size_t)-1) == BQ28Z_ERR_INVALID_ARG);
+    assert(bq28z_sec_unlock_full(&ctx, TEST_UNSEAL_KEY, TEST_FA_KEY) == BQ28Z_OK);
+    assert(bq28z_rom_flash_begin(&ctx, true, true) == BQ28Z_OK);
+    assert(bq28z_rom_flash_write(&ctx, BQ28Z_ROM_REGION_DF, 0x4000u, buf, (size_t)-1) == BQ28Z_ERR_OUT_OF_RANGE);
+
+    /* 4. Incomplete erase anti-brick guard: refuse FLASH_END when IF/IFIB erased but not written */
+    memset(buf, 0xA5, 32u);
+    assert(bq28z_rom_flash_write(&ctx, BQ28Z_ROM_REGION_DF, 0x4000u, buf, 32u) == BQ28Z_OK);
+    assert(bq28z_rom_flash_end(&ctx, true) == BQ28Z_ERR_STATE);
+
+    /* 5. 1-byte IFIB 0x5AAF signature interception + complete write + normal-mode exit verification */
+    assert(bq28z_rom_flash_write(&ctx, BQ28Z_ROM_REGION_IF, 0x100000u, buf, 32u) == BQ28Z_OK);
+    uint8_t sig_lo = 0xAFu;
+    uint8_t sig_hi = 0x5Au;
+    assert(bq28z_rom_flash_write(&ctx, BQ28Z_ROM_REGION_IFIB, 0x140000u, &sig_lo, 1u) == BQ28Z_OK);
+    assert(bq28z_rom_flash_write(&ctx, BQ28Z_ROM_REGION_IFIB, 0x140001u, &sig_hi, 1u) == BQ28Z_OK);
+    assert(dev.ifib[0] == 0xFFu && dev.ifib[1] == 0xFFu);
+    assert(bq28z_rom_flash_end(&ctx, true) == BQ28Z_OK);
+    assert(!dev.in_rom && dev.ifib[0] == 0xAFu && dev.ifib[1] == 0x5Au);
+
+    /* 6. Session capability & max_payload enforcement + UNLOCK invalid mode */
+    bq28z_proto_session_t sess;
+    uint8_t arena[320];
+    uint8_t resp[BQ28Z_PROTO_MAX_FRAME];
+    bq28z_proto_frame_t req;
+    memset(&req, 0, sizeof(req));
+    bq28z_proto_session_init(&sess, arena, sizeof(arena));
+
+    req.ver = BQ28Z_PROTO_VER;
+    req.cmd = (uint8_t)BQ28Z_CMD_HANDSHAKE;
+    req.seq = 1u;
+    req.len = 6u;
+    req.payload[0] = (uint8_t)BQ28Z_CAP_INFO;
+    req.payload[4] = 64u;
+    assert(bq28z_proto_dispatch_session(&ctx, &sess, &req, resp, sizeof(resp)) > 0u);
+    assert(sess.active && sess.negotiated_max_payload == 64u);
+
+    /* UNLOCK must be blocked because CAP_SECURITY was not negotiated */
+    memset(&req, 0, sizeof(req));
+    req.ver = BQ28Z_PROTO_VER;
+    req.cmd = (uint8_t)BQ28Z_CMD_UNLOCK;
+    req.seq = 2u;
+    req.len = 9u;
+    req.payload[8] = 3u;
+    size_t rlen = bq28z_proto_dispatch_session(&ctx, &sess, &req, resp, sizeof(resp));
+    assert(rlen >= 11u);
+    int16_t st16 = (int16_t)((uint16_t)resp[7] | ((uint16_t)resp[8] << 8u));
+    assert(st16 == (int16_t)BQ28Z_ERR_UNSUPPORTED);
+
+    /* Invalid UNLOCK mode (99) rejected even without session */
+    req.payload[8] = 99u;
+    rlen = bq28z_proto_dispatch(&ctx, &req, resp, sizeof(resp));
+    assert(rlen >= 11u);
+    st16 = (int16_t)((uint16_t)resp[7] | ((uint16_t)resp[8] << 8u));
+    assert(st16 == (int16_t)BQ28Z_ERR_INVALID_ARG);
+
+    /* 7. Repeated 0xAA SOF resync + USB CDC USBD_BUSY retry */
+    uint8_t wire[32];
+    size_t wlen = bq28z_proto_encode((uint8_t)BQ28Z_CMD_PING, 0x55u, NULL, 0u, wire, sizeof(wire));
+    assert(wlen > 0u);
+    usb_cdc_service_t svc;
+    g_busy_tx_calls = 0u;
+    g_busy_tx_sent = 0u;
+    usb_cdc_service_init(&svc, &ctx, busy_once_tx, NULL);
+    uint8_t noise[3] = { 0x00u, 0xAAu, 0xAAu };
+    assert(usb_cdc_service_rx_isr(&svc, noise, sizeof(noise)) == sizeof(noise));
+    assert(usb_cdc_service_rx_isr(&svc, wire, wlen) == wlen);
+    usb_cdc_service_poll(&svc);
+    assert(g_busy_tx_calls == 1u && g_busy_tx_sent == 0u && svc.tx_pending_len > 0u);
+    usb_cdc_service_poll(&svc);
+    assert(g_busy_tx_calls == 2u && g_busy_tx_sent > 0u && svc.tx_pending_len == 0u);
+}
+
 int main(void) {
     printf("Full build sizeof(bq28z_ctx_t) = %zu bytes\n", sizeof(bq28z_ctx_t));
     RUN_TEST(test_sealed_full_telemetry);
@@ -462,6 +583,7 @@ int main(void) {
     RUN_TEST(test_handshake_arena_and_usb_cdc);
     RUN_TEST(test_dual_slot_concurrency);
     RUN_TEST(test_tiered_polling_hotplug_and_pd_bridge);
+    RUN_TEST(test_adversarial_hardening_regressions);
     printf("All %d C99 full-build test suites passed.\n", g_passed);
     return 0;
 }

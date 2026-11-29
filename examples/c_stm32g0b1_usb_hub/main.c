@@ -27,12 +27,18 @@ static int send_and_check(usb_cdc_service_t *svc, tx_capture_t *cap,
     bq28z_proto_parser_t rp;
     bq28z_proto_frame_t rf;
     size_t n = bq28z_proto_encode(cmd, seq, pay, plen, req, sizeof(req));
+    if (n == 0u) {
+        return -98;
+    }
     cap->len = 0u;
     (void)usb_cdc_service_rx_isr(svc, req, n);
     usb_cdc_service_poll(svc);
     bq28z_proto_parser_init(&rp);
     for (size_t i = 0u; i < cap->len; ++i) {
         if (bq28z_proto_parser_feed(&rp, cap->buf[i], &rf)) {
+            if (rf.len < 2u) {
+                return -97;
+            }
             int16_t st = (int16_t)((uint16_t)rf.payload[0] | ((uint16_t)rf.payload[1] << 8u));
             return (int)st;
         }

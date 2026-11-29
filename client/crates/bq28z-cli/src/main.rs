@@ -1,5 +1,5 @@
 use bq28z_core::{srec_to_flashstream, Bq28zClient, ProfileRegistry, SerialTransport, SrecImage};
-use clap::{Parser, Subcommand};
+use clap::{ArgAction, Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::fs;
 use std::path::PathBuf;
@@ -18,11 +18,14 @@ struct Cli {
     #[arg(short, long, global = true, default_value_t = 115200)]
     baud: u32,
 
-    #[arg(long, global = true, default_value = "bq28z610_v0_17")]
-    profile: String,
+    #[arg(long, global = true)]
+    profile: Option<String>,
 
     #[arg(long, global = true)]
     profiles_file: Option<PathBuf>,
+
+    #[arg(short = 'y', long, global = true, default_value_t = false)]
+    yes: bool,
 
     #[command(subcommand)]
     cmd: Commands,
@@ -62,11 +65,17 @@ enum Commands {
     DumpSrec {
         #[arg(short, long)]
         output: PathBuf,
+        #[arg(long, default_value_t = true, action = ArgAction::Set)]
+        exit_fw: bool,
+    },
+    BusRecover {
+        #[arg(long, default_value_t = true, action = ArgAction::Set)]
+        exit_rom: bool,
     },
     FlashSrec {
         #[arg(short, long)]
         input: PathBuf,
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = ArgAction::Set)]
         exit_fw: bool,
     },
     AnalyzeSrec {
@@ -86,18 +95,32 @@ fn parse_hex_u32(s: &str) -> Result<u32, String> {
         .strip_prefix("0x")
         .or_else(|| s.strip_prefix("0X"))
         .unwrap_or(s);
+    if clean.is_empty() || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("invalid hex '{}'", s));
+    }
     u32::from_str_radix(clean, 16).map_err(|_| format!("invalid hex '{}'", s))
+}
+
+fn parse_hex_u16(s: &str) -> Result<u16, String> {
+    let v = parse_hex_u32(s)?;
+    u16::try_from(v).map_err(|_| format!("address '{}' exceeds 16-bit range", s))
 }
 
 fn parse_hex_bytes(s: &str) -> Result<Vec<u8>, String> {
     let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if !clean.is_ascii() {
+        return Err("hex string must be ASCII".into());
+    }
     if !clean.len().is_multiple_of(2) {
         return Err("hex string must have even length".into());
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
     for i in (0..clean.len()).step_by(2) {
-        let b = u8::from_str_radix(&clean[i..i + 2], 16)
-            .map_err(|_| format!("invalid hex byte '{}'", &clean[i..i + 2]))?;
+        let pair = &clean[i..i + 2];
+        if !pair.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid hex byte '{}'", pair));
+        }
+        let b = u8::from_str_radix(pair, 16).map_err(|_| format!("invalid hex byte '{}'", pair))?;
         out.push(b);
     }
     Ok(out)
@@ -110,7 +133,20 @@ fn load_profile(cli: &Cli) -> Result<bq28z_core::ChipProfile, String> {
     } else {
         ProfileRegistry::builtin().map_err(|e| e.to_string())?
     };
-    reg.get(&cli.profile).cloned().map_err(|e| e.to_string())
+    match cli.profile.as_deref() {
+        Some(id) => reg.get(id).cloned().map_err(|e| e.to_string()),
+        None => reg.default_profile().cloned().map_err(|e| e.to_string()),
+    }
+}
+
+fn require_yes(cli: &Cli, op: &str) -> Result<(), String> {
+    if !cli.yes {
+        return Err(format!(
+            "refusing {} without --yes confirmation flag (pass -y/--yes to proceed)",
+            op
+        ));
+    }
+    Ok(())
 }
 
 fn open_client(cli: &Cli) -> Result<Bq28zClient<SerialTransport>, String> {
@@ -121,7 +157,9 @@ fn open_client(cli: &Cli) -> Result<Bq28zClient<SerialTransport>, String> {
     let profile = load_profile(cli)?;
     let transport = SerialTransport::open(port, cli.baud, Duration::from_millis(1500))
         .map_err(|e| e.to_string())?;
-    Ok(Bq28zClient::new(transport, profile))
+    let mut client = Bq28zClient::new(transport, profile);
+    client.handshake(0xFF, 320).map_err(|e| e.to_string())?;
+    Ok(client)
 }
 
 fn make_progress(total: u64, msg: &str) -> ProgressBar {
@@ -168,7 +206,9 @@ fn run() -> Result<(), String> {
         }
         Commands::Info => {
             let mut client = open_client(&cli)?;
-            let info = client.get_info().map_err(|e| e.to_string())?;
+            let res = client.get_info().map_err(|e| e.to_string());
+            let _ = client.disconnect();
+            let info = res?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?
@@ -176,7 +216,9 @@ fn run() -> Result<(), String> {
         }
         Commands::Status => {
             let mut client = open_client(&cli)?;
-            let st = client.get_ext_status().map_err(|e| e.to_string())?;
+            let res = client.get_ext_status().map_err(|e| e.to_string());
+            let _ = client.disconnect();
+            let st = res?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?
@@ -186,70 +228,103 @@ fn run() -> Result<(), String> {
             unseal,
             full_access,
         } => {
-            let mut client = open_client(&cli)?;
             let uk = parse_hex_u32(unseal)?;
             let fk = match full_access {
                 Some(s) => Some(parse_hex_u32(s)?),
                 None => None,
             };
-            let sec = client.unlock(uk, fk).map_err(|e| e.to_string())?;
+            let mut client = open_client(&cli)?;
+            let res = client.unlock(uk, fk).map_err(|e| e.to_string());
+            let _ = client.disconnect();
+            let sec = res?;
             println!("Security state SEC1:SEC0 = {}", sec);
         }
         Commands::Seal => {
             let mut client = open_client(&cli)?;
-            client.seal().map_err(|e| e.to_string())?;
+            let res = client.seal().map_err(|e| e.to_string());
+            let _ = client.disconnect();
+            res?;
             println!("Device sealed.");
         }
         Commands::Reset => {
+            require_yes(&cli, "device reset")?;
             let mut client = open_client(&cli)?;
-            client.reset().map_err(|e| e.to_string())?;
+            let res = client.reset().map_err(|e| e.to_string());
+            let _ = client.disconnect();
+            res?;
             println!("Device reset sent.");
         }
         Commands::ReadDf { addr, len } => {
+            let a = parse_hex_u16(addr)?;
             let mut client = open_client(&cli)?;
-            let a = parse_hex_u32(addr)? as u16;
-            let bytes = client.read_df(a, *len).map_err(|e| e.to_string())?;
+            let res = client.read_df(a, *len).map_err(|e| e.to_string());
+            let _ = client.disconnect();
+            let bytes = res?;
             for b in &bytes {
                 print!("{:02X} ", b);
             }
             println!();
         }
         Commands::WriteDf { addr, hex } => {
-            let mut client = open_client(&cli)?;
-            let a = parse_hex_u32(addr)? as u16;
+            require_yes(&cli, "Data Flash write")?;
+            let a = parse_hex_u16(addr)?;
             let bytes = parse_hex_bytes(hex)?;
-            client.write_df(a, &bytes).map_err(|e| e.to_string())?;
+            let mut client = open_client(&cli)?;
+            let res = client.write_df(a, &bytes).map_err(|e| e.to_string());
+            let _ = client.disconnect();
+            res?;
             println!("Wrote {} bytes to DF 0x{:04X}.", bytes.len(), a);
         }
         Commands::SetParam { name, value } => {
+            require_yes(&cli, "Data Flash parameter update")?;
             let mut client = open_client(&cli)?;
-            client.set_param(name, *value).map_err(|e| e.to_string())?;
+            let res = client.set_param(name, *value).map_err(|e| e.to_string());
+            let _ = client.disconnect();
+            res?;
             println!("Updated DF param '{}' = {}.", name, value);
         }
-        Commands::DumpSrec { output } => {
+        Commands::DumpSrec { output, exit_fw } => {
             let mut client = open_client(&cli)?;
             let pb = make_progress(1, "Dumping ROM");
-            let img = client
+            let res = client
                 .dump_srec(|done, total| {
                     pb.set_length(total as u64);
                     pb.set_position(done as u64);
                 })
-                .map_err(|e| e.to_string())?;
+                .and_then(|img| {
+                    if *exit_fw {
+                        let _ = client.bus_recover(true)?;
+                    }
+                    Ok(img)
+                })
+                .map_err(|e| e.to_string());
+            let _ = client.disconnect();
+            let img = res?;
             pb.finish_with_message("Dump complete");
             fs::write(output, img.encode(16)).map_err(|e| e.to_string())?;
             println!("Saved SREC to {}", output.display());
         }
-        Commands::FlashSrec { input, exit_fw } => {
+        Commands::BusRecover { exit_rom } => {
             let mut client = open_client(&cli)?;
+            let res = client.bus_recover(*exit_rom).map_err(|e| e.to_string());
+            let _ = client.disconnect();
+            let still_in_rom = res?;
+            println!("Bus recovery done (in_rom = {}).", still_in_rom);
+        }
+        Commands::FlashSrec { input, exit_fw } => {
+            require_yes(&cli, "ROM SREC flash")?;
             let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
             let img = SrecImage::parse(&text).map_err(|e| e.to_string())?;
+            let mut client = open_client(&cli)?;
             let pb = make_progress(1, "Flashing ROM");
-            client
+            let res = client
                 .flash_srec(&img, *exit_fw, |done, total| {
                     pb.set_length(total as u64);
                     pb.set_position(done as u64);
                 })
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string());
+            let _ = client.disconnect();
+            res?;
             pb.finish_with_message("Flash complete");
             println!("Flashed {} bytes successfully.", img.memory.len());
         }

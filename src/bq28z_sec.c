@@ -1,12 +1,15 @@
-#include "bq28z/bq28z.h"
+#include "internal/bq28z_internal.h"
 
 #if BQ28Z_ENABLE_SECURITY
 
-extern void bq28z_mode_enter_internal(bq28z_ctx_t *ctx, bq28z_mode_tag_t tag);
-extern bq28z_status_t bq28z_poll_until_done_internal(bq28z_ctx_t *ctx);
 
-static bool time_reached(uint32_t now, uint32_t deadline) {
-    return (int32_t)(now - deadline) >= 0;
+
+static uint8_t sec_mac_csum(const uint8_t *buf, size_t len) {
+    uint8_t s = 0u;
+    for (size_t i = 0u; i < len; ++i) {
+        s = (uint8_t)(s + buf[i]);
+    }
+    return (uint8_t)(0xFFu - s);
 }
 
 static bq28z_status_t check_cooldown(bq28z_ctx_t *ctx, uint32_t now) {
@@ -28,7 +31,7 @@ bq28z_status_t bq28z_sec_unlock_start(bq28z_ctx_t *ctx, uint32_t unseal_key,
                                       uint32_t full_access_key, uint8_t stage_mode) {
     uint32_t now;
     bq28z_status_t st;
-    if (!ctx || stage_mode < 1u || stage_mode > 3u) { return BQ28Z_ERR_INVALID_ARG; }
+    if (!bq28z_ctx_is_valid(ctx) || stage_mode < 1u || stage_mode > 3u) { return BQ28Z_ERR_INVALID_ARG; }
     if (bq28z_task_is_busy(ctx)) { return BQ28Z_ERR_BUSY; }
     now = ctx->hal.get_tick_ms(ctx->hal.user_ctx);
     if ((st = check_cooldown(ctx, now)) != BQ28Z_OK) { return st; }
@@ -45,7 +48,7 @@ bq28z_status_t bq28z_sec_unlock_start(bq28z_ctx_t *ctx, uint32_t unseal_key,
 }
 
 bq28z_status_t bq28z_sec_seal_start(bq28z_ctx_t *ctx) {
-    if (!ctx) { return BQ28Z_ERR_INVALID_ARG; }
+    if (!bq28z_ctx_is_valid(ctx)) { return BQ28Z_ERR_INVALID_ARG; }
     if (bq28z_task_is_busy(ctx)) { return BQ28Z_ERR_BUSY; }
     bq28z_mode_enter_internal(ctx, BQ28Z_MODE_SECURITY);
     ctx->bus_busy = true;
@@ -58,12 +61,27 @@ bq28z_status_t bq28z_sec_seal_start(bq28z_ctx_t *ctx) {
 static bq28z_status_t read_sec_state_direct(bq28z_ctx_t *ctx, bq28z_sec_state_t *out) {
     uint8_t *blk = (uint8_t *)ctx->scratch_aligned;
     uint8_t reg = ctx->profile->mac_cmd_reg;
+    uint8_t total_len;
+    size_t plen;
     uint32_t raw;
     bq28z_status_t st = ctx->hal.i2c_write_read(ctx->hal.user_ctx, ctx->profile->normal_addr7,
                                                 &reg, 1u, blk, 36u);
     if (st != BQ28Z_OK) { return st; }
-    raw = (uint32_t)blk[2] | ((uint32_t)blk[3] << 8u) |
-          ((uint32_t)blk[4] << 16u) | ((uint32_t)blk[5] << 24u);
+    if (blk[0] != 0x54u || blk[1] != 0x00u) {
+        return BQ28Z_ERR_VERIFY_MISMATCH;
+    }
+    total_len = blk[35];
+    if (total_len < 6u || total_len > 36u) {
+        return BQ28Z_ERR_CHECKSUM;
+    }
+    plen = (size_t)(total_len - 4u);
+    if (sec_mac_csum(blk, 2u + plen) != blk[34]) {
+        return BQ28Z_ERR_CHECKSUM;
+    }
+    raw = (uint32_t)blk[2] | ((uint32_t)blk[3] << 8u);
+    if (plen >= 4u) {
+        raw |= ((uint32_t)blk[4] << 16u) | ((uint32_t)blk[5] << 24u);
+    }
     *out = (bq28z_sec_state_t)((raw >> ctx->profile->op_status_sec_shift) & 0x03u);
     return BQ28Z_OK;
 }
@@ -72,19 +90,19 @@ bq28z_status_t bq28z_sec_step_internal(bq28z_ctx_t *ctx, uint32_t now) {
     bq28z_sec_state_t sec = BQ28Z_SEC_RESERVED;
     bq28z_status_t st;
 
-    if (!time_reached(now, ctx->deadline_ms)) {
+    if (!bq28z_time_reached(now, ctx->deadline_ms)) {
         return BQ28Z_IN_PROGRESS;
     }
 
     if (ctx->async_op == (uint8_t)BQ28Z_ASYNC_SEC_SEAL) {
         switch (ctx->async_step) {
             case 0u:
-                if ((st = bq28z_mac_cmd(ctx, ctx->profile->seal_cmd)) != BQ28Z_OK) { return st; }
+                if ((st = bq28z_mac_cmd_internal(ctx, ctx->profile->seal_cmd)) != BQ28Z_OK) { return st; }
                 ctx->deadline_ms = now + 20u;
                 ctx->async_step = 1u;
                 return BQ28Z_IN_PROGRESS;
             case 1u:
-                if ((st = bq28z_mac_cmd(ctx, 0x0054u)) != BQ28Z_OK) { return st; }
+                if ((st = bq28z_mac_cmd_internal(ctx, 0x0054u)) != BQ28Z_OK) { return st; }
                 ctx->deadline_ms = now + 2u;
                 ctx->async_step = 2u;
                 return BQ28Z_IN_PROGRESS;
@@ -95,12 +113,12 @@ bq28z_status_t bq28z_sec_step_internal(bq28z_ctx_t *ctx, uint32_t now) {
                     ctx->profile->seal_cmd_fallback == ctx->profile->seal_cmd) {
                     return BQ28Z_ERR_SECURITY;
                 }
-                if ((st = bq28z_mac_cmd(ctx, ctx->profile->seal_cmd_fallback)) != BQ28Z_OK) { return st; }
+                if ((st = bq28z_mac_cmd_internal(ctx, ctx->profile->seal_cmd_fallback)) != BQ28Z_OK) { return st; }
                 ctx->deadline_ms = now + 20u;
                 ctx->async_step = 3u;
                 return BQ28Z_IN_PROGRESS;
             case 3u:
-                if ((st = bq28z_mac_cmd(ctx, 0x0054u)) != BQ28Z_OK) { return st; }
+                if ((st = bq28z_mac_cmd_internal(ctx, 0x0054u)) != BQ28Z_OK) { return st; }
                 ctx->deadline_ms = now + 2u;
                 ctx->async_step = 4u;
                 return BQ28Z_IN_PROGRESS;
@@ -113,7 +131,7 @@ bq28z_status_t bq28z_sec_step_internal(bq28z_ctx_t *ctx, uint32_t now) {
     /* Non-blocking two-stage UNSEAL / FULL_ACCESS state machine */
     switch (ctx->async_step) {
         case 0u:
-            if ((st = bq28z_mac_cmd(ctx, 0x0054u)) != BQ28Z_OK) { return st; }
+            if ((st = bq28z_mac_cmd_internal(ctx, 0x0054u)) != BQ28Z_OK) { return st; }
             ctx->deadline_ms = now + 2u;
             ctx->async_step = 1u;
             return BQ28Z_IN_PROGRESS;
@@ -133,7 +151,7 @@ bq28z_status_t bq28z_sec_step_internal(bq28z_ctx_t *ctx, uint32_t now) {
             return BQ28Z_IN_PROGRESS;
         case 2u: /* Send Unseal Word 1 */
             ctx->mode.sec.word1_tick_ms = now;
-            if ((st = bq28z_mac_cmd(ctx, (uint16_t)(ctx->mode.sec.key_unseal & 0xFFFFu))) != BQ28Z_OK) { return st; }
+            if ((st = bq28z_mac_cmd_internal(ctx, (uint16_t)(ctx->mode.sec.key_unseal & 0xFFFFu))) != BQ28Z_OK) { return st; }
             ctx->deadline_ms = now + 5u;
             ctx->async_step = 3u;
             return BQ28Z_IN_PROGRESS;
@@ -142,12 +160,12 @@ bq28z_status_t bq28z_sec_step_internal(bq28z_ctx_t *ctx, uint32_t now) {
                 record_sec_fail(ctx, now);
                 return BQ28Z_ERR_TIMING;
             }
-            if ((st = bq28z_mac_cmd(ctx, (uint16_t)(ctx->mode.sec.key_unseal >> 16u))) != BQ28Z_OK) { return st; }
+            if ((st = bq28z_mac_cmd_internal(ctx, (uint16_t)(ctx->mode.sec.key_unseal >> 16u))) != BQ28Z_OK) { record_sec_fail(ctx, now); return st; }
             ctx->deadline_ms = now + 10u;
             ctx->async_step = 4u;
             return BQ28Z_IN_PROGRESS;
         case 4u:
-            if ((st = bq28z_mac_cmd(ctx, 0x0054u)) != BQ28Z_OK) { return st; }
+            if ((st = bq28z_mac_cmd_internal(ctx, 0x0054u)) != BQ28Z_OK) { return st; }
             ctx->deadline_ms = now + 2u;
             ctx->async_step = 5u;
             return BQ28Z_IN_PROGRESS;
@@ -163,7 +181,7 @@ bq28z_status_t bq28z_sec_step_internal(bq28z_ctx_t *ctx, uint32_t now) {
             return BQ28Z_IN_PROGRESS;
         case 6u: /* Send Full Access Word 1 */
             ctx->mode.sec.word1_tick_ms = now;
-            if ((st = bq28z_mac_cmd(ctx, (uint16_t)(ctx->mode.sec.key_fa & 0xFFFFu))) != BQ28Z_OK) { return st; }
+            if ((st = bq28z_mac_cmd_internal(ctx, (uint16_t)(ctx->mode.sec.key_fa & 0xFFFFu))) != BQ28Z_OK) { return st; }
             ctx->deadline_ms = now + 5u;
             ctx->async_step = 7u;
             return BQ28Z_IN_PROGRESS;
@@ -172,12 +190,12 @@ bq28z_status_t bq28z_sec_step_internal(bq28z_ctx_t *ctx, uint32_t now) {
                 record_sec_fail(ctx, now);
                 return BQ28Z_ERR_TIMING;
             }
-            if ((st = bq28z_mac_cmd(ctx, (uint16_t)(ctx->mode.sec.key_fa >> 16u))) != BQ28Z_OK) { return st; }
+            if ((st = bq28z_mac_cmd_internal(ctx, (uint16_t)(ctx->mode.sec.key_fa >> 16u))) != BQ28Z_OK) { record_sec_fail(ctx, now); return st; }
             ctx->deadline_ms = now + 10u;
             ctx->async_step = 8u;
             return BQ28Z_IN_PROGRESS;
         case 8u:
-            if ((st = bq28z_mac_cmd(ctx, 0x0054u)) != BQ28Z_OK) { return st; }
+            if ((st = bq28z_mac_cmd_internal(ctx, 0x0054u)) != BQ28Z_OK) { return st; }
             ctx->deadline_ms = now + 2u;
             ctx->async_step = 9u;
             return BQ28Z_IN_PROGRESS;
@@ -215,7 +233,7 @@ bq28z_status_t bq28z_sec_seal(bq28z_ctx_t *ctx) {
 
 bq28z_status_t bq28z_sec_reset(bq28z_ctx_t *ctx) {
     bq28z_status_t st;
-    if (!ctx) { return BQ28Z_ERR_INVALID_ARG; }
+    if (!bq28z_ctx_is_valid(ctx)) { return BQ28Z_ERR_INVALID_ARG; }
     if (bq28z_task_is_busy(ctx)) { return BQ28Z_ERR_BUSY; }
     st = bq28z_mac_cmd(ctx, ctx->profile->reset_cmd);
     if (st != BQ28Z_OK) { return st; }
@@ -226,17 +244,17 @@ bq28z_status_t bq28z_sec_reset(bq28z_ctx_t *ctx) {
 }
 
 bq28z_status_t bq28z_sec_pf_clear(bq28z_ctx_t *ctx) {
-    if (!ctx) { return BQ28Z_ERR_INVALID_ARG; }
+    if (!bq28z_ctx_is_valid(ctx)) { return BQ28Z_ERR_INVALID_ARG; }
     return bq28z_mac_cmd(ctx, ctx->profile->pf_clear_cmd);
 }
 
 bq28z_status_t bq28z_sec_fet_control(bq28z_ctx_t *ctx) {
-    if (!ctx) { return BQ28Z_ERR_INVALID_ARG; }
+    if (!bq28z_ctx_is_valid(ctx)) { return BQ28Z_ERR_INVALID_ARG; }
     return bq28z_mac_cmd(ctx, ctx->profile->fet_control_cmd);
 }
 
 bq28z_status_t bq28z_sec_gauge_en(bq28z_ctx_t *ctx) {
-    if (!ctx) { return BQ28Z_ERR_INVALID_ARG; }
+    if (!bq28z_ctx_is_valid(ctx)) { return BQ28Z_ERR_INVALID_ARG; }
     return bq28z_mac_cmd(ctx, ctx->profile->gauge_en_cmd);
 }
 #endif

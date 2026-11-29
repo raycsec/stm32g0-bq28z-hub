@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure & Build C99 Full Libraries and Simulator
+      - name: Configure & Build C99 Full Libraries, Tests and Examples
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel
@@ -19,19 +19,32 @@ jobs:
       - name: Run C99 Full Unit Tests (CTest)
         run: ctest --test-dir build --output-on-failure
 
-      - name: Verify Minimal Read-Only Feature-Stripped Build
+      - name: Build & Run C99 Unit Tests with ASan + UBSan
+        run: |
+          cmake -B build_asan -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake --build build_asan --target test_libbq28z --parallel
+          ctest --test-dir build_asan --output-on-failure
+
+      - name: Verify Minimal Read-Only Feature-Stripped Build & Tests
         run: |
           cmake -B build_ro -DCMAKE_BUILD_TYPE=MinSizeRel \
             -DBQ28Z_ENABLE_EXT_STATUS=OFF -DBQ28Z_ENABLE_SECURITY=OFF \
             -DBQ28Z_ENABLE_DF_READ=OFF -DBQ28Z_ENABLE_DF_WRITE=OFF \
             -DBQ28Z_ENABLE_ROM_DUMP=OFF -DBQ28Z_ENABLE_ROM_FLASH=OFF \
-            -DBQ28Z_BUILD_TESTS=OFF
+            -DBQ28Z_ENABLE_USB_PROTO=ON -DBQ28Z_BUILD_TESTS=ON
           cmake --build build_ro --parallel
+          ctest --test-dir build_ro --output-on-failure
+
+      - name: Configure-Only Smoke Check for STM32G0B1 Firmware Wiring
+        run: |
+          cmake -B build_fw_smoke -DBQ28Z_BUILD_STM32G0_APP=ON \
+            -DBQ28Z_BUILD_TESTS=OFF -DBQ28Z_BUILD_EXAMPLES=OFF
 
       - name: Run Python Binary Wire E2E Verification
         run: python3 tests/e2e_wire_test.py --sim build/tests/c/bq28z_host_sim
 
-      - name: Install Linux system deps for serialport (libudev)
+      - name: Install libudev Dependency for serialport
         run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
 
       - name: Install Rust Toolchain
@@ -45,8 +58,14 @@ jobs:
           cargo fmt --check
           cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Rust Unit & Dual-End C↔Rust E2E Tests
+      - name: Rust Unit, Feature-Stripped & Dual-End C↔Rust E2E Tests
         working-directory: client
         env:
           BQ28Z_HOST_SIM_BIN: ${{ github.workspace }}/build/tests/c/bq28z_host_sim
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace
+          cargo test -p bq28z-core --no-default-features --lib
+
+      - name: Check Rust SDK Example
+        working-directory: examples/rust_sdk_usage
+        run: cargo clippy --all-targets -- -D warnings

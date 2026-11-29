@@ -3,6 +3,9 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+/* S-record count byte is u8 (max 255): 2 (Sx) + 2 (count) + 255 * 2 = 514 ASCII chars */
+const MAX_SREC_LINE_LEN: usize = 514;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MemoryRegion {
     pub start: u32,
@@ -18,6 +21,12 @@ pub struct SrecImage {
 }
 
 fn parse_hex_bytes(s: &str, line_no: usize) -> Result<Vec<u8>> {
+    if !s.is_ascii() {
+        return Err(Error::SrecParse {
+            line: line_no,
+            msg: "non-ASCII characters in hex record".into(),
+        });
+    }
     if !s.len().is_multiple_of(2) {
         return Err(Error::SrecParse {
             line: line_no,
@@ -26,9 +35,16 @@ fn parse_hex_bytes(s: &str, line_no: usize) -> Result<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(s.len() / 2);
     for i in (0..s.len()).step_by(2) {
-        let byte = u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| Error::SrecParse {
+        let pair = &s[i..i + 2];
+        if !pair.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::SrecParse {
+                line: line_no,
+                msg: format!("invalid hex byte '{}'", pair),
+            });
+        }
+        let byte = u8::from_str_radix(pair, 16).map_err(|_| Error::SrecParse {
             line: line_no,
-            msg: format!("invalid hex byte '{}'", &s[i..i + 2]),
+            msg: format!("invalid hex byte '{}'", pair),
         })?;
         out.push(byte);
     }
@@ -40,7 +56,7 @@ fn srec_checksum(count: u8, payload_without_csum: &[u8]) -> u8 {
     for &b in payload_without_csum {
         sum = sum.wrapping_add(b as u32);
     }
-    !sum as u8
+    (!sum) as u8
 }
 
 impl SrecImage {
@@ -54,16 +70,27 @@ impl SrecImage {
 
     pub fn parse(text: &str) -> Result<Self> {
         let mut img = Self::new();
+        let mut data_records: u32 = 0;
         for (idx, raw_line) in text.lines().enumerate() {
             let line_no = idx + 1;
             let line = raw_line.trim();
             if line.is_empty() {
                 continue;
             }
-            if !line.starts_with('S') || line.len() < 4 {
+            if !line.is_ascii() || !line.starts_with('S') || line.len() < 4 {
                 return Err(Error::SrecParse {
                     line: line_no,
-                    msg: "record must start with 'S'".into(),
+                    msg: "record must be ASCII and start with 'S'".into(),
+                });
+            }
+            if line.len() > MAX_SREC_LINE_LEN {
+                return Err(Error::SrecParse {
+                    line: line_no,
+                    msg: format!(
+                        "record length {} exceeds max {}",
+                        line.len(),
+                        MAX_SREC_LINE_LEN
+                    ),
                 });
             }
             let rtype = &line[0..2];
@@ -99,10 +126,14 @@ impl SrecImage {
             let body = &bytes[1..bytes.len() - 1];
             match rtype {
                 "S0" => {
-                    if body.len() >= 2 {
-                        let s = String::from_utf8_lossy(&body[2..]).to_string();
-                        img.header = Some(s);
+                    if body.len() < 2 {
+                        return Err(Error::SrecParse {
+                            line: line_no,
+                            msg: "short S0".into(),
+                        });
                     }
+                    let s = String::from_utf8_lossy(&body[2..]).to_string();
+                    img.header = Some(s);
                 }
                 "S1" => {
                     if body.len() < 2 {
@@ -112,8 +143,21 @@ impl SrecImage {
                         });
                     }
                     let addr = u16::from_be_bytes([body[0], body[1]]) as u32;
+                    data_records = data_records.saturating_add(1);
                     for (i, &b) in body[2..].iter().enumerate() {
-                        img.memory.insert(addr + i as u32, b);
+                        let a = addr
+                            .checked_add(i as u32)
+                            .filter(|&x| x <= u16::MAX as u32)
+                            .ok_or_else(|| Error::SrecParse {
+                                line: line_no,
+                                msg: "S1 address overflow".into(),
+                            })?;
+                        if img.memory.insert(a, b).is_some() {
+                            return Err(Error::SrecParse {
+                                line: line_no,
+                                msg: format!("overlapping SREC address 0x{:06X}", a),
+                            });
+                        }
                     }
                 }
                 "S2" => {
@@ -125,8 +169,21 @@ impl SrecImage {
                     }
                     let addr =
                         ((body[0] as u32) << 16) | ((body[1] as u32) << 8) | (body[2] as u32);
+                    data_records = data_records.saturating_add(1);
                     for (i, &b) in body[3..].iter().enumerate() {
-                        img.memory.insert(addr + i as u32, b);
+                        let a = addr
+                            .checked_add(i as u32)
+                            .filter(|&x| x <= 0x00FF_FFFF)
+                            .ok_or_else(|| Error::SrecParse {
+                                line: line_no,
+                                msg: "S2 address overflow".into(),
+                            })?;
+                        if img.memory.insert(a, b).is_some() {
+                            return Err(Error::SrecParse {
+                                line: line_no,
+                                msg: format!("overlapping SREC address 0x{:06X}", a),
+                            });
+                        }
                     }
                 }
                 "S3" => {
@@ -137,28 +194,85 @@ impl SrecImage {
                         });
                     }
                     let addr = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                    data_records = data_records.saturating_add(1);
                     for (i, &b) in body[4..].iter().enumerate() {
-                        img.memory.insert(addr + i as u32, b);
+                        let a = addr.checked_add(i as u32).ok_or_else(|| Error::SrecParse {
+                            line: line_no,
+                            msg: "S3 address overflow".into(),
+                        })?;
+                        if img.memory.insert(a, b).is_some() {
+                            return Err(Error::SrecParse {
+                                line: line_no,
+                                msg: format!("overlapping SREC address 0x{:06X}", a),
+                            });
+                        }
                     }
                 }
-                "S5" | "S6" => {}
-                "S7" => {
-                    if body.len() == 4 {
-                        img.entry_point =
-                            Some(u32::from_be_bytes([body[0], body[1], body[2], body[3]]));
+                "S5" => {
+                    if body.len() != 2 {
+                        return Err(Error::SrecParse {
+                            line: line_no,
+                            msg: "invalid S5 length".into(),
+                        });
                     }
+                    let expected = u16::from_be_bytes([body[0], body[1]]) as u32;
+                    if expected != data_records {
+                        return Err(Error::SrecParse {
+                            line: line_no,
+                            msg: format!(
+                                "S5 record count {} mismatches parsed {}",
+                                expected, data_records
+                            ),
+                        });
+                    }
+                }
+                "S6" => {
+                    if body.len() != 3 {
+                        return Err(Error::SrecParse {
+                            line: line_no,
+                            msg: "invalid S6 length".into(),
+                        });
+                    }
+                    let expected =
+                        ((body[0] as u32) << 16) | ((body[1] as u32) << 8) | (body[2] as u32);
+                    if expected != data_records {
+                        return Err(Error::SrecParse {
+                            line: line_no,
+                            msg: format!(
+                                "S6 record count {} mismatches parsed {}",
+                                expected, data_records
+                            ),
+                        });
+                    }
+                }
+                "S7" => {
+                    if body.len() != 4 {
+                        return Err(Error::SrecParse {
+                            line: line_no,
+                            msg: "invalid S7 length".into(),
+                        });
+                    }
+                    img.entry_point =
+                        Some(u32::from_be_bytes([body[0], body[1], body[2], body[3]]));
                 }
                 "S8" => {
-                    if body.len() == 3 {
-                        img.entry_point = Some(
-                            ((body[0] as u32) << 16) | ((body[1] as u32) << 8) | (body[2] as u32),
-                        );
+                    if body.len() != 3 {
+                        return Err(Error::SrecParse {
+                            line: line_no,
+                            msg: "invalid S8 length".into(),
+                        });
                     }
+                    img.entry_point =
+                        Some(((body[0] as u32) << 16) | ((body[1] as u32) << 8) | (body[2] as u32));
                 }
                 "S9" => {
-                    if body.len() == 2 {
-                        img.entry_point = Some(u16::from_be_bytes([body[0], body[1]]) as u32);
+                    if body.len() != 2 {
+                        return Err(Error::SrecParse {
+                            line: line_no,
+                            msg: "invalid S9 length".into(),
+                        });
                     }
+                    img.entry_point = Some(u16::from_be_bytes([body[0], body[1]]) as u32);
                 }
                 other => {
                     return Err(Error::SrecParse {
@@ -179,11 +293,11 @@ impl SrecImage {
         };
         let mut prev = start;
         for addr in iter {
-            if addr != prev + 1 {
+            if prev.checked_add(1) != Some(addr) {
                 out.push(MemoryRegion {
                     start,
                     end: prev,
-                    len: (prev - start + 1) as usize,
+                    len: ((prev as u64) - (start as u64) + 1) as usize,
                 });
                 start = addr;
             }
@@ -192,7 +306,7 @@ impl SrecImage {
         out.push(MemoryRegion {
             start,
             end: prev,
-            len: (prev - start + 1) as usize,
+            len: ((prev as u64) - (start as u64) + 1) as usize,
         });
         out
     }
@@ -200,8 +314,12 @@ impl SrecImage {
     pub fn extract_range(&self, start: u32, len: usize, fill: u8) -> Vec<u8> {
         let mut out = vec![fill; len];
         for (i, slot) in out.iter_mut().enumerate() {
-            if let Some(&b) = self.memory.get(&(start + i as u32)) {
-                *slot = b;
+            if let Ok(off) = u32::try_from(i) {
+                if let Some(addr) = start.checked_add(off) {
+                    if let Some(&b) = self.memory.get(&addr) {
+                        *slot = b;
+                    }
+                }
             }
         }
         out
@@ -211,35 +329,44 @@ impl SrecImage {
         let chunk_sz = bytes_per_record.clamp(1, 32);
         let mut out = String::new();
         let hdr = self.header.as_deref().unwrap_or("stm32g0-bq28z-hub");
-        let mut s0_body = vec![0x00, 0x00];
-        s0_body.extend_from_slice(hdr.as_bytes());
+        let hdr_bytes = hdr.as_bytes();
+        let hdr_len = hdr_bytes.len().min(252);
+        let mut s0_body = Vec::with_capacity(2 + hdr_len);
+        s0_body.extend_from_slice(&[0x00, 0x00]);
+        s0_body.extend_from_slice(&hdr_bytes[..hdr_len]);
         write_record(&mut out, "S0", &s0_body);
 
         let max_addr = self.memory.keys().next_back().copied().unwrap_or(0);
-        let use_s3 = max_addr > 0x00FF_FFFF;
+        let entry = self.entry_point.unwrap_or(0x0010_0000);
+        let use_s3 = max_addr > 0x00FF_FFFF || entry > 0x00FF_FFFF;
 
         for region in self.regions() {
-            let mut addr = region.start;
-            while addr <= region.end {
-                let remain = (region.end - addr + 1) as usize;
+            let mut addr: u64 = region.start as u64;
+            let end_u64: u64 = region.end as u64;
+            while addr <= end_u64 {
+                let remain = (end_u64 - addr + 1) as usize;
                 let n = remain.min(chunk_sz);
+                let addr_u32 = addr as u32;
                 let mut body = Vec::with_capacity(4 + n);
                 if use_s3 {
-                    body.extend_from_slice(&addr.to_be_bytes());
+                    body.extend_from_slice(&addr_u32.to_be_bytes());
                 } else {
-                    body.push(((addr >> 16) & 0xFF) as u8);
-                    body.push(((addr >> 8) & 0xFF) as u8);
-                    body.push((addr & 0xFF) as u8);
+                    body.push(((addr_u32 >> 16) & 0xFF) as u8);
+                    body.push(((addr_u32 >> 8) & 0xFF) as u8);
+                    body.push((addr_u32 & 0xFF) as u8);
                 }
                 for i in 0..n {
-                    body.push(self.memory[&(addr + i as u32)]);
+                    if let Some(a) = addr_u32.checked_add(i as u32) {
+                        if let Some(&byte) = self.memory.get(&a) {
+                            body.push(byte);
+                        }
+                    }
                 }
                 write_record(&mut out, if use_s3 { "S3" } else { "S2" }, &body);
-                addr += n as u32;
+                addr += n as u64;
             }
         }
 
-        let entry = self.entry_point.unwrap_or(0x0010_0000);
         if use_s3 {
             write_record(&mut out, "S7", &entry.to_be_bytes());
         } else {

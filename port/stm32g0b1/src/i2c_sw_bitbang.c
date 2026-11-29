@@ -17,6 +17,7 @@ static bq28z_status_t wait_scl_high(bq28z_sw_i2c_t *bus) {
 static bq28z_status_t sw_start(bq28z_sw_i2c_t *bus) {
     bq28z_status_t st;
     bus->gpio.sda_set(bus->gpio.ctx, true);
+    bus->gpio.delay_us(bus->gpio.ctx, bus->half_period_us);
     st = wait_scl_high(bus);
     if (st != BQ28Z_OK) {
         return st;
@@ -38,6 +39,8 @@ static bq28z_status_t sw_stop(bq28z_sw_i2c_t *bus) {
     bus->gpio.delay_us(bus->gpio.ctx, bus->half_period_us);
     st = wait_scl_high(bus);
     if (st != BQ28Z_OK) {
+        /* Always release SDA open-drain line even on SCL stretch timeout */
+        bus->gpio.sda_set(bus->gpio.ctx, true);
         return st;
     }
     bus->gpio.delay_us(bus->gpio.ctx, bus->half_period_us);
@@ -66,8 +69,8 @@ static bq28z_status_t sw_write_byte(bq28z_sw_i2c_t *bus, uint8_t byte, bool *ack
     if (st != BQ28Z_OK) {
         return st;
     }
-    *acked = !bus->gpio.sda_read(bus->gpio.ctx);
     bus->gpio.delay_us(bus->gpio.ctx, bus->half_period_us);
+    *acked = !bus->gpio.sda_read(bus->gpio.ctx);
     bus->gpio.scl_set(bus->gpio.ctx, false);
     bus->gpio.delay_us(bus->gpio.ctx, bus->half_period_us);
     return BQ28Z_OK;
@@ -84,10 +87,10 @@ static bq28z_status_t sw_read_byte(bq28z_sw_i2c_t *bus, bool send_ack, uint8_t *
         if (st != BQ28Z_OK) {
             return st;
         }
+        bus->gpio.delay_us(bus->gpio.ctx, bus->half_period_us);
         if (bus->gpio.sda_read(bus->gpio.ctx)) {
             val |= 1u;
         }
-        bus->gpio.delay_us(bus->gpio.ctx, bus->half_period_us);
         bus->gpio.scl_set(bus->gpio.ctx, false);
         bus->gpio.delay_us(bus->gpio.ctx, bus->half_period_us);
     }
@@ -96,10 +99,13 @@ static bq28z_status_t sw_read_byte(bq28z_sw_i2c_t *bus, bool send_ack, uint8_t *
     bus->gpio.delay_us(bus->gpio.ctx, bus->half_period_us);
     st = wait_scl_high(bus);
     if (st != BQ28Z_OK) {
+        bus->gpio.sda_set(bus->gpio.ctx, true);
         return st;
     }
     bus->gpio.delay_us(bus->gpio.ctx, bus->half_period_us);
     bus->gpio.scl_set(bus->gpio.ctx, false);
+    /* Hold SDA low briefly after SCL falling edge to satisfy t_HD;DAT and avoid false STOP */
+    bus->gpio.delay_us(bus->gpio.ctx, bus->half_period_us);
     bus->gpio.sda_set(bus->gpio.ctx, true);
     bus->gpio.delay_us(bus->gpio.ctx, bus->half_period_us);
     *out = val;
@@ -122,6 +128,7 @@ bq28z_status_t bq28z_sw_i2c_init(bq28z_sw_i2c_t *bus, const bq28z_sw_i2c_gpio_t 
 
 bq28z_status_t bq28z_sw_i2c_recover(void *user_ctx) {
     bq28z_sw_i2c_t *bus = (bq28z_sw_i2c_t *)user_ctx;
+    bq28z_status_t st;
     if (!bus) {
         return BQ28Z_ERR_INVALID_ARG;
     }
@@ -136,8 +143,16 @@ bq28z_status_t bq28z_sw_i2c_recover(void *user_ctx) {
             break;
         }
     }
-    (void)sw_stop(bus);
-    return bus->gpio.sda_read(bus->gpio.ctx) ? BQ28Z_OK : BQ28Z_ERR_I2C_BUS;
+    /* Pull SCL low before sw_stop() so SDA low does not create an extra START */
+    bus->gpio.scl_set(bus->gpio.ctx, false);
+    bus->gpio.delay_us(bus->gpio.ctx, bus->half_period_us);
+    st = sw_stop(bus);
+    if (st != BQ28Z_OK) {
+        return st;
+    }
+    return (bus->gpio.scl_read(bus->gpio.ctx) && bus->gpio.sda_read(bus->gpio.ctx))
+               ? BQ28Z_OK
+               : BQ28Z_ERR_I2C_BUS;
 }
 
 bq28z_status_t bq28z_sw_i2c_write(void *user_ctx, uint8_t addr7,

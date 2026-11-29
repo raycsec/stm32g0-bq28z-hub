@@ -32,7 +32,7 @@ Non-blocking ISO C99 library (`libbq28z`), STM32G0B1 port (`port/stm32g0b1`), an
 ├── client/crates/
 │   ├── bq28z-core/         # Rust library (Transport, SREC, FlashStream, ProfileRegistry, Client)
 │   └── bq28z-cli/          # Rust CLI binary
-├── examples/               # 4 compilable C99 & Rust examples
+├── examples/               # 5 compilable C99 & Rust examples
 ├── tests/                  # Mock bq28z610 simulator, C99 unit tests, wire E2E script
 └── docs/                   # usb_protocol.md, rom_protocol.md
 ```
@@ -50,13 +50,15 @@ Set via `include/bq28z/bq28z_config.h`, CMake `-DBQ28Z_ENABLE_*=ON|OFF`, or comp
 | `BQ28Z_ENABLE_ROM_DUMP` | `ON` | Omits ROM Mode dump functions |
 | `BQ28Z_ENABLE_ROM_FLASH` | `ON` | Omits ROM Mode erase/write/commit functions |
 | `BQ28Z_ENABLE_USB_PROTO` | `ON` | Excludes `src/bq28z_proto.c` and `usb_cdc_service.c` |
-| `BQ28Z_ENABLE_I2C_HW` | `ON` | Excludes `port/stm32g0b1/src/i2c_hw_stm32g0.c` |
+| `BQ28Z_ENABLE_I2C_HW` | `ON` | Excludes `bq28z::i2c_hw` (`port/stm32g0b1/src/i2c_hw_stm32g0.c` and `i2c_msp_stm32g0.c`) |
 | `BQ28Z_ENABLE_I2C_SW` | `ON` | Excludes `port/stm32g0b1/src/i2c_sw_bitbang.c` |
 | `BQ28Z_USE_HW_CRC` | `OFF` (`1` on `STM32G0B1xx`) | Uses 32 B nibble-table CRC16-CCITT instead of STM32G0B1 `CRC` peripheral |
 
 Compile-time `#error` checks:
 - `(BQ28Z_ENABLE_DF_WRITE || BQ28Z_ENABLE_ROM_DUMP || BQ28Z_ENABLE_ROM_FLASH) && !BQ28Z_ENABLE_SECURITY` fails compilation.
+- `(BQ28Z_ENABLE_DF_WRITE || BQ28Z_ENABLE_ROM_DUMP || BQ28Z_ENABLE_ROM_FLASH) && !BQ28Z_ENABLE_INFO` fails compilation.
 - `defined(BQ28Z_PORT_STM32G0B1) && !BQ28Z_ENABLE_I2C_HW && !BQ28Z_ENABLE_I2C_SW` fails compilation.
+- `BQ28Z_PROVIDE_I2C_IRQ_HANDLERS && !BQ28Z_PROVIDE_I2C_MSP` fails compilation.
 
 Measured object footprint (`gcc 12.2.0`, `-std=c99 -Os -ffunction-sections -fdata-sections`, `.bss = 0 B` in all profiles):
 - Minimal Read-Only (`INFO=1` only): `.text = 5,770 B`, `sizeof(bq28z_ctx_t) = 232 B` (64-bit) / ~148 B (32-bit M0+).
@@ -70,13 +72,13 @@ Measured object footprint (`gcc 12.2.0`, `-std=c99 -Os -ffunction-sections -fdat
 set(BQ28Z_ENABLE_ROM_DUMP  OFF CACHE BOOL "" FORCE)
 set(BQ28Z_ENABLE_ROM_FLASH OFF CACHE BOOL "" FORCE)
 add_subdirectory(external/stm32g0-bq28z-hub)
-target_link_libraries(app PRIVATE bq28z::core)
+target_link_libraries(app PRIVATE bq28z::core bq28z::i2c_hw) # optional: bq28z::sw_i2c bq28z::proto bq28z::usb_cdc
 ```
 
 ### STM32CubeIDE / Makefile
 1. Add include paths: `include`, `src` (internal), and `port/stm32g0b1/include`.
 2. Compile base sources: `src/bq28z_profile.c`, `src/bq28z_core.c`, `src/bq28z_interlock.c`, `src/bq28z_info.c`, `src/bq28z_api.c`.
-3. Add optional sources matching enabled flags: `src/bq28z_sec.c`, `src/bq28z_df.c`, `src/bq28z_rom.c`, `src/bq28z_proto.c`.
+3. Add optional sources matching enabled flags (`src/bq28z_sec.c`, `src/bq28z_df.c`, `src/bq28z_rom.c`, `src/bq28z_proto.c`) and needed STM32 port sources (`port/stm32g0b1/src/{i2c_hw_stm32g0,i2c_msp_stm32g0,i2c_sw_bitbang,usb_cdc_service}.c`; set `BQ28Z_PROVIDE_I2C_MSP=0` and `BQ28Z_PROVIDE_I2C_IRQ_HANDLERS=0` if CubeMX provides its own MSP/IRQ).
 4. Pass `-std=c99 -ffunction-sections -fdata-sections` and linker flag `-Wl,--gc-sections`.
 
 ### Implementing `bq28z_hal_t` (HW DMA I2C vs SW Bit-Bang I2C)
@@ -114,6 +116,7 @@ bq28z-core = { path = "../stm32g0-bq28z-hub/client/crates/bq28z-core" }
 - `examples/c_minimal_readonly/main.c`: `SEALED` telemetry with all optional flags disabled.
 - `examples/c_unlock_df_edit/main.c`: Non-blocking two-stage unlock, Data Flash read/write/verify, and `Seal`.
 - `examples/c_stm32g0b1_usb_hub/main.c`: STM32G0B1 USB CDC hub binding `libbq28z` + `libbq28z_proto` + handshake arena + `power_is_safe()`.
+- `examples/c_stm32g0b1_firmware/main.c`: Complete STM32G0B1 firmware reference entry (built with `-DBQ28Z_BUILD_STM32G0_APP=ON`).
 - `examples/rust_sdk_usage/src/main.rs`: `bq28z-core` handshake, telemetry, unlock, `dump_srec`, and `flash_srec`.
 
 ### Non-Blocking `bq28z_poll()` Loop
@@ -133,13 +136,15 @@ bq28z-cli -p /dev/ttyACM0 info
 bq28z-cli -p /dev/ttyACM0 status
 bq28z-cli -p /dev/ttyACM0 unlock --unseal 0x12345678 --full-access 0x9ABCDEF0
 bq28z-cli -p /dev/ttyACM0 read-df --addr 0x4240 --len 2
-bq28z-cli -p /dev/ttyACM0 write-df --addr 0x4240 --hex 0000
-bq28z-cli -p /dev/ttyACM0 set-param --name cycle_count --value 0
+bq28z-cli -p /dev/ttyACM0 -y write-df --addr 0x4240 --hex 0000
+bq28z-cli -p /dev/ttyACM0 -y set-param --name cycle_count --value 0
 bq28z-cli -p /dev/ttyACM0 dump-srec -o backup.srec
-bq28z-cli -p /dev/ttyACM0 flash-srec -i firmware.srec
+bq28z-cli -p /dev/ttyACM0 -y flash-srec -i firmware.srec
+bq28z-cli -p /dev/ttyACM0 bus-recover
 bq28z-cli analyze-srec -i firmware.srec
 bq28z-cli srec-to-fs --profile bq28z610_v0_17 -i firmware.srec -o firmware.bq.fs
 ```
+> Destructive or state-mutating CLI commands (`reset`, `write-df`, `set-param`, `flash-srec`) require explicit `-y` / `--yes` confirmation.
 
 ### Adding a New Chip Profile
 - C99: Define `static const bq28z_chip_profile_t my_chip = { ... };`, register into a caller-owned `bq28z_profile_registry_t` via `bq28z_profile_register(&reg, &my_chip)`, and look up with `bq28z_profile_find(&reg, device_type, fw_version)`.
@@ -150,7 +155,7 @@ bq28z-cli srec-to-fs --profile bq28z610_v0_17 -i firmware.srec -o firmware.bq.fs
 | Signal | STM32G0B1 Pin | Hardware Requirement |
 |---|---|---|
 | `SCL` | `PB10` (`I2C2`) / `PB6` (`I2C1`) | 4.7 kOhm pull-up to 3.3 V; 100 kHz (`I2C_TIMINGR = 0xB0420F13` @ 48 MHz) |
-| `SDA` | `PB11` (`I2C2`) / `PB7` (`I2C1`) | 4.7 kOhm pull-up to 3.3 V; `I2C_NOSTRETCH_DISABLE`, timeout `>= 500 ms` |
+| `SDA` | `PB11` (`I2C2`) / `PB7` (`I2C1`) | 4.7 kOhm pull-up to 3.3 V; `I2C_NOSTRETCH_DISABLE`, HW `TIMEOUTR <= 174.8 ms` (default 170 ms) + `>= 500 ms` SW watchdog |
 | `GND` | `VSS` | Common ground with battery `P-` / `PACK-` |
 | `PRES` | `PB0` (`OUTPUT_OD`) | 1 kOhm series resistor to pack wake pin (`bq28z610` itself has no PRES pin); release Hi-Z during flash |
 | `PWR_GOOD` | `PB1` (Input) | Active-high rail monitor gating DF/ROM writes |
@@ -158,7 +163,7 @@ bq28z-cli srec-to-fs --profile bq28z610_v0_17 -i firmware.srec -o firmware.bq.fs
 
 Precautions:
 1. Do not connect programmer or MCU `3.3 V`/`5 V` pins to battery `P+`/`PACK+`. Connect only `GND`, `SDA`, `SCL`, and optional `PRES` (via 1 kOhm).
-2. Keep `I2C_NOSTRETCH_DISABLE` and timeout `>= 500 ms`. Call `bq28z_bus_recover()` (9 open-drain SCL pulses + STOP) if SDA locks low.
+2. Keep `I2C_NOSTRETCH_DISABLE`, hardware `TIMEOUTR <= 174.8 ms` (default 170 ms), and `>= 500 ms` software watchdog. Call `bq28z_bus_recover()` (9 open-drain SCL pulses + STOP) if SDA locks low.
 3. `bq28z_rom_flash_write()` holds back IFIB `0x0000..0x0001` as `0xFF 0xFF` until `bq28z_rom_flash_end()` writes `0x5AAF`. If power drops prior to commit, the gauge stays at ROM address `0x0B` for recovery via `bq28z_rom_recover()` or re-flashing.
 4. Pass Unseal and Full Access keys at runtime only; do not commit OEM keys or vendor files.
 

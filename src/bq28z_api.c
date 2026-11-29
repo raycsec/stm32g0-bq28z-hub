@@ -23,7 +23,12 @@ bq28z_status_t bq28z_get_temperature_01c(bq28z_ctx_t *ctx, int16_t *temp_01c_out
     bq28z_status_t st;
     if (!temp_01c_out) { return BQ28Z_ERR_INVALID_ARG; }
     st = bq28z_read_std_u16(ctx, 0x06u, &t01k);
-    if (st == BQ28Z_OK) { *temp_01c_out = (int16_t)((int32_t)t01k - 2731); }
+    if (st == BQ28Z_OK) {
+        int32_t c = (int32_t)t01k - 2731;
+        if (c < -32768) { c = -32768; }
+        if (c > 32767) { c = 32767; }
+        *temp_01c_out = (int16_t)c;
+    }
     return st;
 }
 
@@ -56,6 +61,7 @@ bq28z_status_t bq28z_get_battery_status(bq28z_ctx_t *ctx, uint16_t *status_out) 
 }
 
 bq28z_status_t bq28z_get_sec_state(bq28z_ctx_t *ctx, bq28z_sec_state_t *sec_out) {
+    if (!sec_out) { return BQ28Z_ERR_INVALID_ARG; }
     return bq28z_info_read_op_status(ctx, NULL, sec_out);
 }
 #endif
@@ -92,6 +98,7 @@ bq28z_status_t bq28z_read_qmax_cells_mah(bq28z_ctx_t *ctx,
                                          int16_t *qmax2_out) {
     int32_t v = 0;
     bq28z_status_t st;
+    if (!ctx || (!qmax1_out && !qmax2_out)) { return BQ28Z_ERR_INVALID_ARG; }
     if (qmax1_out) {
         if ((st = bq28z_df_get_param(ctx, BQ28Z_DF_PARAM_QMAX_CELL1, &v)) != BQ28Z_OK) { return st; }
         *qmax1_out = (int16_t)v;
@@ -127,6 +134,7 @@ bq28z_status_t bq28z_read_charge_current_ma(bq28z_ctx_t *ctx,
                                             int16_t *high_ma_out) {
     int32_t v = 0;
     bq28z_status_t st;
+    if (!ctx || (!low_ma_out && !med_ma_out && !high_ma_out)) { return BQ28Z_ERR_INVALID_ARG; }
     if (low_ma_out) {
         if ((st = bq28z_df_get_param(ctx, BQ28Z_DF_PARAM_CHG_CURRENT_STD_LOW_MA, &v)) != BQ28Z_OK) { return st; }
         *low_ma_out = (int16_t)v;
@@ -175,10 +183,11 @@ bq28z_status_t bq28z_write_charge_current_ma(bq28z_ctx_t *ctx,
 bq28z_status_t bq28z_write_protections_mask(bq28z_ctx_t *ctx,
                                             uint8_t prot_a, uint8_t prot_b,
                                             uint8_t prot_c, uint8_t prot_d) {
-    uint8_t mask[4] = { prot_a, prot_b, prot_c, prot_d };
-    const bq28z_df_param_desc_t *desc = bq28z_profile_get_df_param(ctx ? ctx->profile : NULL,
-                                                                   BQ28Z_DF_PARAM_ENABLED_PROT_A);
-    if (!ctx || !desc) { return BQ28Z_ERR_INVALID_ARG; }
-    return bq28z_df_write(ctx, desc->addr, mask, sizeof(mask));
+    bq28z_status_t st;
+    if (!ctx) { return BQ28Z_ERR_INVALID_ARG; }
+    if ((st = bq28z_df_set_param(ctx, BQ28Z_DF_PARAM_ENABLED_PROT_A, (int32_t)prot_a)) != BQ28Z_OK) { return st; }
+    if ((st = bq28z_df_set_param(ctx, BQ28Z_DF_PARAM_ENABLED_PROT_B, (int32_t)prot_b)) != BQ28Z_OK) { return st; }
+    if ((st = bq28z_df_set_param(ctx, BQ28Z_DF_PARAM_ENABLED_PROT_C, (int32_t)prot_c)) != BQ28Z_OK) { return st; }
+    return bq28z_df_set_param(ctx, BQ28Z_DF_PARAM_ENABLED_PROT_D, (int32_t)prot_d);
 }
 #endif

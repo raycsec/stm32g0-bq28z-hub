@@ -8,6 +8,9 @@ pub trait Transport {
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<()>;
     fn flush(&mut self) -> Result<()>;
     fn set_timeout(&mut self, timeout: Duration) -> Result<()>;
+    fn timeout(&self) -> Option<Duration> {
+        None
+    }
 }
 
 pub struct PipeTransport<R: Read, W: Write> {
@@ -29,8 +32,13 @@ impl<R: Read, W: Write> Transport for PipeTransport<R, W> {
     }
 
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
-        self.reader.read_exact(buf)?;
-        Ok(())
+        self.reader.read_exact(buf).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                Error::Timeout
+            } else {
+                Error::Io(e)
+            }
+        })
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -100,10 +108,12 @@ pub struct SerialTransport {
 #[cfg(feature = "serial")]
 impl SerialTransport {
     pub fn open(port_name: &str, baud_rate: u32, timeout: Duration) -> Result<Self> {
-        let port = serialport::new(port_name, baud_rate)
+        let mut port = serialport::new(port_name, baud_rate)
             .timeout(timeout)
             .open()
             .map_err(|e| Error::Io(std::io::Error::other(e)))?;
+        /* Assert DTR so STM32 USB CDC ACM firmware enables host-side streaming */
+        let _ = port.write_data_terminal_ready(true);
         Ok(Self { port })
     }
 }
@@ -117,8 +127,13 @@ impl Transport for SerialTransport {
     }
 
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
-        self.port.read_exact(buf)?;
-        Ok(())
+        self.port.read_exact(buf).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                Error::Timeout
+            } else {
+                Error::Io(e)
+            }
+        })
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -130,5 +145,9 @@ impl Transport for SerialTransport {
         self.port
             .set_timeout(timeout)
             .map_err(|e| Error::Io(std::io::Error::other(e)))
+    }
+
+    fn timeout(&self) -> Option<Duration> {
+        Some(self.port.timeout())
     }
 }

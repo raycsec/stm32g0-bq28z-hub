@@ -53,6 +53,7 @@ static inline void bq28z_pd_build_bcdb(const bq28z_std_info_t *info,
 }
 
 static inline void bq28z_pd_pack_bcdb(const bq28z_pd_bcdb_t *bcdb, uint8_t out9[9]) {
+    if (!bcdb || !out9) { return; }
     bq28z_write_le16(&out9[0], bcdb->vid);
     bq28z_write_le16(&out9[2], bcdb->pid);
     bq28z_write_le16(&out9[4], bcdb->design_cap_01wh);

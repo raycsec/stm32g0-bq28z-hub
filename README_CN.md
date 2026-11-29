@@ -32,7 +32,7 @@
 ├── client/crates/
 │   ├── bq28z-core/         # Rust 库（Transport, SREC, FlashStream, ProfileRegistry, Client）
 │   └── bq28z-cli/          # Rust CLI 工具
-├── examples/               # 4 个可编译 C99 与 Rust 示例
+├── examples/               # 5 个可编译 C99 与 Rust 示例
 ├── tests/                  # bq28z610 软件模拟器、C99 单元测试、线协议 E2E 脚本
 └── docs/                   # usb_protocol.md, rom_protocol.md
 ```
@@ -50,13 +50,15 @@
 | `BQ28Z_ENABLE_ROM_DUMP` | `ON` | 移除 ROM 模式提取函数 |
 | `BQ28Z_ENABLE_ROM_FLASH` | `ON` | 移除 ROM 模式擦除/写入/提交函数 |
 | `BQ28Z_ENABLE_USB_PROTO` | `ON` | 不编译 `src/bq28z_proto.c` 与 `usb_cdc_service.c` |
-| `BQ28Z_ENABLE_I2C_HW` | `ON` | 不编译 `port/stm32g0b1/src/i2c_hw_stm32g0.c` |
+| `BQ28Z_ENABLE_I2C_HW` | `ON` | 不编译 `bq28z::i2c_hw`（`port/stm32g0b1/src/i2c_hw_stm32g0.c` 与 `i2c_msp_stm32g0.c`） |
 | `BQ28Z_ENABLE_I2C_SW` | `ON` | 不编译 `port/stm32g0b1/src/i2c_sw_bitbang.c` |
 | `BQ28Z_USE_HW_CRC` | `OFF`（`STM32G0B1xx` 为 `1`） | 使用 32 B 半字节查表 CRC16-CCITT 替代 STM32G0B1 硬件 `CRC` 外设 |
 
 编译期 `#error` 规则：
 - `(BQ28Z_ENABLE_DF_WRITE || BQ28Z_ENABLE_ROM_DUMP || BQ28Z_ENABLE_ROM_FLASH) && !BQ28Z_ENABLE_SECURITY` 触发编译错误。
+- `(BQ28Z_ENABLE_DF_WRITE || BQ28Z_ENABLE_ROM_DUMP || BQ28Z_ENABLE_ROM_FLASH) && !BQ28Z_ENABLE_INFO` 触发编译错误。
 - `defined(BQ28Z_PORT_STM32G0B1) && !BQ28Z_ENABLE_I2C_HW && !BQ28Z_ENABLE_I2C_SW` 触发编译错误。
+- `BQ28Z_PROVIDE_I2C_IRQ_HANDLERS && !BQ28Z_PROVIDE_I2C_MSP` 触发编译错误。
 
 实测目标文件体积（`gcc 12.2.0`，`-std=c99 -Os -ffunction-sections -fdata-sections`，3 档配置 `.bss` 均为 `0 B`）：
 - 极简只读（仅 `INFO=1`）：`.text = 5,770 B`，`sizeof(bq28z_ctx_t) = 232 B`（64 位）/ 约 148 B（32 位 M0+）。
@@ -70,13 +72,13 @@
 set(BQ28Z_ENABLE_ROM_DUMP  OFF CACHE BOOL "" FORCE)
 set(BQ28Z_ENABLE_ROM_FLASH OFF CACHE BOOL "" FORCE)
 add_subdirectory(external/stm32g0-bq28z-hub)
-target_link_libraries(app PRIVATE bq28z::core)
+target_link_libraries(app PRIVATE bq28z::core bq28z::i2c_hw) # 按需附加 bq28z::sw_i2c bq28z::proto bq28z::usb_cdc
 ```
 
 ### STM32CubeIDE / Makefile
 1. 添加头文件目录：`include`、`src`（内部头文件）及 `port/stm32g0b1/include`。
 2. 加入基础源文件：`src/bq28z_profile.c`、`src/bq28z_core.c`、`src/bq28z_interlock.c`、`src/bq28z_info.c`、`src/bq28z_api.c`。
-3. 按启用开关加入：`src/bq28z_sec.c`、`src/bq28z_df.c`、`src/bq28z_rom.c`、`src/bq28z_proto.c`。
+3. 按启用开关加入：`src/bq28z_sec.c`、`src/bq28z_df.c`、`src/bq28z_rom.c`、`src/bq28z_proto.c`，以及所需的 STM32 移植源文件 `port/stm32g0b1/src/{i2c_hw_stm32g0,i2c_msp_stm32g0,i2c_sw_bitbang,usb_cdc_service}.c`（若 CubeMX 已生成 MSP/IRQ，定义 `BQ28Z_PROVIDE_I2C_MSP=0` 与 `BQ28Z_PROVIDE_I2C_IRQ_HANDLERS=0` 让出）。
 4. 编译选项加 `-std=c99 -ffunction-sections -fdata-sections`，链接选项加 `-Wl,--gc-sections`。
 
 ### 实现 `bq28z_hal_t`（切换硬件 DMA I2C 与软件模拟 I2C）
@@ -114,6 +116,7 @@ bq28z-core = { path = "../stm32g0-bq28z-hub/client/crates/bq28z-core" }
 - `examples/c_minimal_readonly/main.c`：关闭全部可选模块的 `SEALED` 遥测示例。
 - `examples/c_unlock_df_edit/main.c`：非阻塞两阶段解锁、Data Flash 读写校验与 `Seal`。
 - `examples/c_stm32g0b1_usb_hub/main.c`：STM32G0B1 USB CDC 枢纽，绑定 `libbq28z` + `libbq28z_proto` + 握手 Arena + `power_is_safe()`。
+- `examples/c_stm32g0b1_firmware/main.c`：STM32G0B1 完整固件参考入口（配合 `-DBQ28Z_BUILD_STM32G0_APP=ON` 构建）。
 - `examples/rust_sdk_usage/src/main.rs`：调用 `bq28z-core` 执行握手、遥测、解锁、`dump_srec` 与 `flash_srec`。
 
 ### 非阻塞 `bq28z_poll()` 调用方式
@@ -133,13 +136,15 @@ bq28z-cli -p /dev/ttyACM0 info
 bq28z-cli -p /dev/ttyACM0 status
 bq28z-cli -p /dev/ttyACM0 unlock --unseal 0x12345678 --full-access 0x9ABCDEF0
 bq28z-cli -p /dev/ttyACM0 read-df --addr 0x4240 --len 2
-bq28z-cli -p /dev/ttyACM0 write-df --addr 0x4240 --hex 0000
-bq28z-cli -p /dev/ttyACM0 set-param --name cycle_count --value 0
+bq28z-cli -p /dev/ttyACM0 -y write-df --addr 0x4240 --hex 0000
+bq28z-cli -p /dev/ttyACM0 -y set-param --name cycle_count --value 0
 bq28z-cli -p /dev/ttyACM0 dump-srec -o backup.srec
-bq28z-cli -p /dev/ttyACM0 flash-srec -i firmware.srec
+bq28z-cli -p /dev/ttyACM0 -y flash-srec -i firmware.srec
+bq28z-cli -p /dev/ttyACM0 bus-recover
 bq28z-cli analyze-srec -i firmware.srec
 bq28z-cli srec-to-fs --profile bq28z610_v0_17 -i firmware.srec -o firmware.bq.fs
 ```
+> 高危写与复位命令（`reset`、`write-df`、`set-param`、`flash-srec`）必须显式传入 `-y` / `--yes` 确认标志。
 
 ### 添加新芯片配置表
 - C99：定义 `static const bq28z_chip_profile_t my_chip = { ... };`，通过调用方持有的 `bq28z_profile_registry_t` 调用 `bq28z_profile_register(&reg, &my_chip)` 并用 `bq28z_profile_find(&reg, device_type, fw_version)` 查找。
@@ -150,7 +155,7 @@ bq28z-cli srec-to-fs --profile bq28z610_v0_17 -i firmware.srec -o firmware.bq.fs
 | 信号 | STM32G0B1 引脚 | 硬件要求 |
 |---|---|---|
 | `SCL` | `PB10`（`I2C2`）/ `PB6`（`I2C1`） | 4.7 kOhm 上拉至 3.3 V；100 kHz（48 MHz 下 `I2C_TIMINGR = 0xB0420F13`） |
-| `SDA` | `PB11`（`I2C2`）/ `PB7`（`I2C1`） | 4.7 kOhm 上拉至 3.3 V；`I2C_NOSTRETCH_DISABLE`，超时 `>= 500 ms` |
+| `SDA` | `PB11`（`I2C2`）/ `PB7`（`I2C1`） | 4.7 kOhm 上拉至 3.3 V；`I2C_NOSTRETCH_DISABLE`，硬件 `TIMEOUTR <= 174.8 ms`（默认 170 ms）+ 软件 `>= 500 ms` 看门狗 |
 | `GND` | `VSS` | 与电池 `P-` / `PACK-` 共地 |
 | `PRES` | `PB0`（开漏输出） | 串 1 kOhm 电阻接电池包唤醒脚（`bq28z610` 芯片本身无 PRES 脚）；刷写期间释放高阻 |
 | `PWR_GOOD` | `PB1`（输入） | 电源监控高电平有效输入，门控 DF/ROM 写入 |
@@ -158,7 +163,7 @@ bq28z-cli srec-to-fs --profile bq28z610_v0_17 -i firmware.srec -o firmware.bq.fs
 
 注意事项：
 1. 严禁将烧录器或 MCU 的 `3.3 V`/`5 V` 电源脚接入电池 `P+`/`PACK+`。仅连接 `GND`、`SDA`、`SCL` 及可选 `PRES`（串 1 kOhm）。
-2. 硬件 I2C 保持 `I2C_NOSTRETCH_DISABLE` 且超时 `>= 500 ms`。SDA 拉死时调用 `bq28z_bus_recover()` 输出 9 个开漏 SCL 脉冲及 STOP。
+2. 硬件 I2C 保持 `I2C_NOSTRETCH_DISABLE`，硬件 `TIMEOUTR <= 174.8 ms`（默认 170 ms）+ 软件 `>= 500 ms` 看门狗兜底。SDA 拉死时调用 `bq28z_bus_recover()` 输出 9 个开漏 SCL 脉冲及 STOP。
 3. `bq28z_rom_flash_write()` 将 IFIB `0x0000..0x0001` 暂存为 `0xFF 0xFF`，仅在 `bq28z_rom_flash_end()` 写入 `0x5AAF`。若此前掉电，芯片停留在 ROM 地址 `0x0B`，可通过 `bq28z_rom_recover()` 或重刷恢复。
 4. Unseal 与 Full Access 密钥仅在运行时传入，不要将原厂密钥或厂商专有文件提交到仓库。
 

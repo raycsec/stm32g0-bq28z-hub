@@ -3,19 +3,26 @@ use std::env;
 use std::fs;
 use std::time::Duration;
 
-fn parse_hex_u32(s: &str) -> u32 {
-    let clean = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
-    u32::from_str_radix(clean, 16).expect("valid 32-bit hex key")
+fn parse_hex_u32(s: &str) -> Result<u32, Box<dyn std::error::Error>> {
+    let clean = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    if clean.is_empty() || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("invalid hex literal '{}'", s).into());
+    }
+    Ok(u32::from_str_radix(clean, 16)?)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
     if args.len() < 4 {
-        eprintln!(
+        let prog = args.first().map(String::as_str).unwrap_or("rust-sdk-usage");
+        return Err(format!(
             "Usage: {} <port> <unseal_hex> <full_access_hex> [flash_input.srec]",
-            args[0]
-        );
-        return Ok(());
+            prog
+        )
+        .into());
     }
 
     let transport = SerialTransport::open(&args[1], 115_200, Duration::from_millis(1500))?;
@@ -33,13 +40,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         info.voltage_mv, info.current_ma, info.rsoc_pct, info.soh_pct, info.cycle_count
     );
 
-    let unseal = parse_hex_u32(&args[2]);
-    let full_access = parse_hex_u32(&args[3]);
+    let unseal = parse_hex_u32(&args[2])?;
+    let full_access = parse_hex_u32(&args[3])?;
     let sec = client.unlock(unseal, Some(full_access))?;
     println!("Unlocked: SEC1:SEC0 = {}", sec);
 
     let backup = client.dump_srec(|done, total| {
-        if done == total || done % 4096 == 0 {
+        if done == total || done.is_multiple_of(4096) {
             println!("Dump progress: {}/{} bytes", done, total);
         }
     })?;
@@ -49,11 +56,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(srec_path) = args.get(4) {
         let img = SrecImage::parse(&fs::read_to_string(srec_path)?)?;
         client.flash_srec(&img, true, |done, total| {
-            if done == total || done % 4096 == 0 {
+            if done == total || done.is_multiple_of(4096) {
                 println!("Flash progress: {}/{} bytes", done, total);
             }
         })?;
         println!("Flashed {} successfully", srec_path);
+    } else {
+        client.bus_recover(true)?;
     }
 
     client.disconnect()?;

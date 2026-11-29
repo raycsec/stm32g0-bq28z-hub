@@ -3,9 +3,23 @@
 
 #ifdef STM32G0B1xx
 #include "stm32g0xx_hal.h"
+#define CDC_MEM_BARRIER() __DMB()
+#else
+#define CDC_MEM_BARRIER() ((void)0)
 #endif
 
 #define RING_MASK (USB_CDC_RX_RING_SIZE - 1u)
+
+BQ28Z_STATIC_ASSERT((USB_CDC_RX_RING_SIZE & (USB_CDC_RX_RING_SIZE - 1u)) == 0u,
+                    usb_cdc_ring_pow2);
+
+static void cdc_secure_zero(void *ptr, size_t len) {
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len > 0u) {
+        *p++ = 0u;
+        len--;
+    }
+}
 
 void usb_cdc_service_init(usb_cdc_service_t *svc, bq28z_ctx_t *gauge,
                           usb_cdc_tx_fn_t tx_fn, void *tx_ctx) {
@@ -18,57 +32,126 @@ void usb_cdc_service_init(usb_cdc_service_t *svc, bq28z_ctx_t *gauge,
 }
 
 void usb_cdc_service_bind_session(usb_cdc_service_t *svc, bq28z_proto_session_t *session) {
-    if (svc) { svc->session = session; }
+    if (!svc) { return; }
+    svc->session = session;
+}
+
+void usb_cdc_service_enable_tx_cplt_gate(usb_cdc_service_t *svc, bool enable) {
+    if (!svc) { return; }
+    svc->use_tx_cplt_gate = enable;
+    svc->tx_in_flight = 0u;
+}
+
+void usb_cdc_service_tx_cplt_isr(usb_cdc_service_t *svc) {
+    if (!svc) { return; }
+    CDC_MEM_BARRIER();
+    svc->tx_in_flight = 0u;
+}
+
+void usb_cdc_service_reset_tx(usb_cdc_service_t *svc) {
+    if (!svc) { return; }
+    svc->tx_pending_len = 0u;
+    CDC_MEM_BARRIER();
+    svc->tx_in_flight = 0u;
 }
 
 size_t usb_cdc_service_rx_isr(usb_cdc_service_t *svc, const uint8_t *data, size_t len) {
     size_t pushed = 0u;
+    uint16_t head;
+    uint16_t tail;
     if (!svc || !data) { return 0u; }
-    for (size_t i = 0u; i < len; ++i) {
-        uint16_t next = (uint16_t)((svc->rx_head + 1u) & RING_MASK);
-        if (next == svc->rx_tail) { break; }
-        svc->rx_ring[svc->rx_head] = data[i];
-        svc->rx_head = next;
-        pushed += 1u;
+    head = svc->rx_head;
+    tail = svc->rx_tail;
+    CDC_MEM_BARRIER();
+    while (pushed < len) {
+        uint16_t next = (uint16_t)((head + 1u) & RING_MASK);
+        if (next == tail) { break; }
+        svc->rx_ring[head] = data[pushed++];
+        head = next;
+    }
+    if (pushed > 0u) {
+        CDC_MEM_BARRIER();
+        svc->rx_head = head;
     }
     return pushed;
 }
 
 void usb_cdc_service_poll(usb_cdc_service_t *svc) {
-    bq28z_proto_frame_t frame;
     if (!svc || !svc->gauge || !svc->tx_fn) { return; }
-
-    /* Advance any active non-blocking gauge state machine first */
     (void)bq28z_task_step(svc->gauge);
 
-    while (svc->rx_tail != svc->rx_head) {
-        uint8_t byte = svc->rx_ring[svc->rx_tail];
-        svc->rx_tail = (uint16_t)((svc->rx_tail + 1u) & RING_MASK);
-        if (bq28z_proto_parser_feed(&svc->parser, byte, &frame)) {
-            /* Reuse parser.raw in-place for TX frame (saves 329 B RAM) */
-            size_t tx_len = bq28z_proto_dispatch_session(
-                svc->gauge, svc->session, &frame,
-                svc->parser.raw, sizeof(svc->parser.raw));
-            if (tx_len > 0u) {
-                (void)svc->tx_fn(svc->tx_ctx, svc->parser.raw, tx_len);
+    /* Do not touch tx_buf while zero-copy USB IN endpoint transfer is still in flight */
+    if (svc->use_tx_cplt_gate && svc->tx_in_flight != 0u) {
+        return;
+    }
+
+    /* Retry any pending TX response (e.g. previous USBD_BUSY) before accepting next frame */
+    if (svc->tx_pending_len > 0u) {
+        if (svc->use_tx_cplt_gate) { svc->tx_in_flight = 1u; CDC_MEM_BARRIER(); }
+        if (svc->tx_fn(svc->tx_ctx, svc->tx_buf, svc->tx_pending_len) == svc->tx_pending_len) {
+            svc->tx_pending_len = 0u;
+        } else {
+            svc->tx_in_flight = 0u;
+        }
+        return;
+    }
+
+    {
+        uint16_t head = svc->rx_head;
+        uint16_t tail = svc->rx_tail;
+        CDC_MEM_BARRIER();
+        while (tail != head) {
+            uint8_t byte = svc->rx_ring[tail];
+            /* Scrub consumed slot in-place before batch-publishing rx_tail (zero SPSC race) */
+            *((volatile uint8_t *)&svc->rx_ring[tail]) = 0u;
+            tail = (uint16_t)((tail + 1u) & RING_MASK);
+            if (bq28z_proto_parser_feed(&svc->parser, byte, &svc->rx_frame)) {
+                uint8_t dispatched_cmd = svc->rx_frame.cmd;
+                size_t tx_len;
+                CDC_MEM_BARRIER();
+                svc->rx_tail = tail;
+                tx_len = bq28z_proto_dispatch_session(
+                    svc->gauge, svc->session, &svc->rx_frame,
+                    svc->tx_buf, sizeof(svc->tx_buf));
+                if (dispatched_cmd == (uint8_t)BQ28Z_CMD_UNLOCK) {
+                    cdc_secure_zero(svc->rx_frame.payload, sizeof(svc->rx_frame.payload));
+                    cdc_secure_zero(svc->parser.raw, sizeof(svc->parser.raw));
+                }
+                if (tx_len > 0u) {
+                    if (svc->use_tx_cplt_gate) { svc->tx_in_flight = 1u; CDC_MEM_BARRIER(); }
+                    if (svc->tx_fn(svc->tx_ctx, svc->tx_buf, tx_len) != tx_len) {
+                        svc->tx_in_flight = 0u;
+                        svc->tx_pending_len = tx_len;
+                    }
+                    /* Submit at most one response frame per poll to avoid overwriting tx_buf */
+                    return;
+                }
             }
+        }
+        if (tail != svc->rx_tail) {
+            CDC_MEM_BARRIER();
+            svc->rx_tail = tail;
         }
     }
 }
 
-void usb_cdc_clock_init_hsi48_crs(void) {
+bq28z_status_t usb_cdc_clock_init_hsi48_crs(void) {
 #ifdef STM32G0B1xx
     RCC_OscInitTypeDef osc = {0};
     RCC_PeriphCLKInitTypeDef pclk = {0};
     RCC_CRSInitTypeDef crs = {0};
 
+    /* RM0444 s4.1.2/4.4.2: remove VDDUSB electrical isolation before enabling USB */
+    __HAL_RCC_PWR_CLK_ENABLE();
+    HAL_PWREx_EnableVddUSB();
+
     osc.OscillatorType = RCC_OSCILLATORTYPE_HSI48;
     osc.HSI48State = RCC_HSI48_ON;
-    (void)HAL_RCC_OscConfig(&osc);
+    if (HAL_RCC_OscConfig(&osc) != HAL_OK) { return BQ28Z_ERR_STATE; }
 
     pclk.PeriphClockSelection = RCC_PERIPHCLK_USB;
     pclk.UsbClockSelection = RCC_USBCLKSOURCE_HSI48;
-    (void)HAL_RCCEx_PeriphCLKConfig(&pclk);
+    if (HAL_RCCEx_PeriphCLKConfig(&pclk) != HAL_OK) { return BQ28Z_ERR_STATE; }
 
     __HAL_RCC_CRS_CLK_ENABLE();
     crs.Prescaler = RCC_CRS_SYNC_DIV1;
@@ -81,7 +164,8 @@ void usb_cdc_clock_init_hsi48_crs(void) {
 
 #if STM32G0_REMAP_PA11_PA12
     __HAL_RCC_SYSCFG_CLK_ENABLE();
-    HAL_SYSCFG_EnablePinRemap(SYSCFG_REMAP_PA11 | SYSCFG_REMAP_PA12);
+    HAL_SYSCFG_EnableRemap(SYSCFG_REMAP_PA11 | SYSCFG_REMAP_PA12);
 #endif
 #endif
+    return BQ28Z_OK;
 }

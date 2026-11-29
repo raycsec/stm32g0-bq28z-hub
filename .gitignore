@@ -1,5 +1,6 @@
 # C / CMake / STM32
 build/
+build_*/
 cmake-build-*/
 *.o
 *.obj
@@ -13,6 +14,7 @@ cmake-build-*/
 
 # Rust / Cargo
 client/target/
+examples/*/target/
 **/*.rs.bk
 
 # IDE / OS
@@ -33,7 +35,7 @@ __pycache__/
 *.gm.fs
 *.srec
 
-# Secrets / local credentials (never commit)
+# Secrets & credentials (never commit)
 .env
 .env.*
 *.pem

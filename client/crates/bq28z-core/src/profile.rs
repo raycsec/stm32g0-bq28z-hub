@@ -1,4 +1,5 @@
 use crate::error::{Error, Result};
+#[cfg(feature = "srec")]
 use crate::srec::SrecImage;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -32,6 +33,7 @@ pub struct DfParamSpec {
 pub struct TimingProfile {
     pub rom_enter_delay: u32,
     pub rom_exit_delay: u32,
+    pub rom_page_erase_delay: u32,
     pub rom_df_mass_erase_delay: u32,
     pub rom_if_mass_erase_delay: u32,
     pub rom_df_row_write_delay: u32,
@@ -51,6 +53,7 @@ pub struct ChipProfile {
     pub enter_rom_cmd: u16,
     pub rom_row_size: usize,
     pub rom_unlock_key: u16,
+    pub rom_valid_fw_magic: u16,
     pub timing_ms: TimingProfile,
     pub df: RegionDesc,
     pub if_region: RegionDesc,
@@ -100,6 +103,7 @@ struct RawMac {
 struct RawTiming {
     rom_enter_delay: u32,
     rom_exit_delay: u32,
+    rom_page_erase_delay: u32,
     rom_df_mass_erase_delay: u32,
     rom_if_mass_erase_delay: u32,
     rom_df_row_write_delay: u32,
@@ -111,6 +115,8 @@ struct RawTiming {
 struct RawRom {
     row_size: usize,
     unlock_key: String,
+    #[serde(default)]
+    valid_fw_magic: Option<String>,
     regions: RawRegions,
 }
 
@@ -142,8 +148,36 @@ fn parse_hex_u32(s: &str) -> Result<u32> {
         .strip_prefix("0x")
         .or_else(|| s.strip_prefix("0X"))
         .unwrap_or(s);
+    if stripped.is_empty() || !stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Profile(format!("invalid hex literal '{}'", s)));
+    }
     u32::from_str_radix(stripped, 16)
         .map_err(|_| Error::Profile(format!("invalid hex literal '{}'", s)))
+}
+
+fn parse_hex_u16(s: &str) -> Result<u16> {
+    let v = parse_hex_u32(s)?;
+    u16::try_from(v).map_err(|_| Error::Profile(format!("hex literal '{}' exceeds u16", s)))
+}
+
+fn parse_hex_u8(s: &str) -> Result<u8> {
+    let v = parse_hex_u32(s)?;
+    u8::try_from(v).map_err(|_| Error::Profile(format!("hex literal '{}' exceeds u8", s)))
+}
+
+fn parse_region(raw: &RawRegion) -> Result<RegionDesc> {
+    let start = parse_hex_u32(&raw.start)?;
+    start.checked_add(raw.size).ok_or_else(|| {
+        Error::Profile(format!(
+            "region start {} + size {} overflows",
+            raw.start, raw.size
+        ))
+    })?;
+    Ok(RegionDesc {
+        start,
+        size: raw.size,
+        rom_base_offset: parse_hex_u16(&raw.rom_base_offset)?,
+    })
 }
 
 pub struct ProfileRegistry {
@@ -161,13 +195,35 @@ impl ProfileRegistry {
             .map_err(|e| Error::Profile(format!("invalid profile JSON: {}", e)))?;
         let mut profiles = BTreeMap::new();
         for p in raw.profiles {
+            if p.rom.row_size == 0 || p.rom.row_size > 253 {
+                return Err(Error::Profile(format!(
+                    "profile '{}' has invalid rom.row_size {} (must be 1..=253)",
+                    p.id, p.rom.row_size
+                )));
+            }
+            let delays = [
+                p.timing_ms.rom_enter_delay,
+                p.timing_ms.rom_exit_delay,
+                p.timing_ms.rom_page_erase_delay,
+                p.timing_ms.rom_df_mass_erase_delay,
+                p.timing_ms.rom_if_mass_erase_delay,
+                p.timing_ms.rom_df_row_write_delay,
+                p.timing_ms.rom_if_row_write_delay,
+                p.timing_ms.rom_ifib_row_write_delay,
+            ];
+            if delays.iter().any(|&d| d > 60_000) {
+                return Err(Error::Profile(format!(
+                    "profile '{}' has timing_ms delay exceeding 60000 ms",
+                    p.id
+                )));
+            }
             let mut df_params = BTreeMap::new();
             for (k, v) in p.df_params {
                 df_params.insert(
                     k,
                     DfParamSpec {
                         id: v.id,
-                        addr: parse_hex_u32(&v.addr)? as u16,
+                        addr: parse_hex_u16(&v.addr)?,
                         size: v.size,
                         signed: v.signed,
                     },
@@ -176,42 +232,42 @@ impl ProfileRegistry {
             let cp = ChipProfile {
                 id: p.id.clone(),
                 name: p.name,
-                device_type: parse_hex_u32(&p.device_type)? as u16,
-                fw_version: parse_hex_u32(&p.fw_version)? as u16,
-                normal_addr7: parse_hex_u32(&p.bus.normal_addr_7bit)? as u8,
-                rom_addr7: parse_hex_u32(&p.bus.rom_addr_7bit)? as u8,
-                mac_cmd_reg: parse_hex_u32(&p.mac.cmd_reg)? as u8,
-                enter_rom_cmd: parse_hex_u32(&p.mac.enter_rom_cmd)? as u16,
+                device_type: parse_hex_u16(&p.device_type)?,
+                fw_version: parse_hex_u16(&p.fw_version)?,
+                normal_addr7: parse_hex_u8(&p.bus.normal_addr_7bit)?,
+                rom_addr7: parse_hex_u8(&p.bus.rom_addr_7bit)?,
+                mac_cmd_reg: parse_hex_u8(&p.mac.cmd_reg)?,
+                enter_rom_cmd: parse_hex_u16(&p.mac.enter_rom_cmd)?,
                 rom_row_size: p.rom.row_size,
-                rom_unlock_key: parse_hex_u32(&p.rom.unlock_key)? as u16,
+                rom_unlock_key: parse_hex_u16(&p.rom.unlock_key)?,
+                rom_valid_fw_magic: match p.rom.valid_fw_magic.as_deref() {
+                    Some(s) => parse_hex_u16(s)?,
+                    None => 0x5AAF,
+                },
                 timing_ms: TimingProfile {
                     rom_enter_delay: p.timing_ms.rom_enter_delay,
                     rom_exit_delay: p.timing_ms.rom_exit_delay,
+                    rom_page_erase_delay: p.timing_ms.rom_page_erase_delay,
                     rom_df_mass_erase_delay: p.timing_ms.rom_df_mass_erase_delay,
                     rom_if_mass_erase_delay: p.timing_ms.rom_if_mass_erase_delay,
                     rom_df_row_write_delay: p.timing_ms.rom_df_row_write_delay,
                     rom_if_row_write_delay: p.timing_ms.rom_if_row_write_delay,
                     rom_ifib_row_write_delay: p.timing_ms.rom_ifib_row_write_delay,
                 },
-                df: RegionDesc {
-                    start: parse_hex_u32(&p.rom.regions.df.start)?,
-                    size: p.rom.regions.df.size,
-                    rom_base_offset: parse_hex_u32(&p.rom.regions.df.rom_base_offset)? as u16,
-                },
-                if_region: RegionDesc {
-                    start: parse_hex_u32(&p.rom.regions.if_region.start)?,
-                    size: p.rom.regions.if_region.size,
-                    rom_base_offset: parse_hex_u32(&p.rom.regions.if_region.rom_base_offset)?
-                        as u16,
-                },
-                ifib: RegionDesc {
-                    start: parse_hex_u32(&p.rom.regions.ifib.start)?,
-                    size: p.rom.regions.ifib.size,
-                    rom_base_offset: parse_hex_u32(&p.rom.regions.ifib.rom_base_offset)? as u16,
-                },
+                df: parse_region(&p.rom.regions.df)?,
+                if_region: parse_region(&p.rom.regions.if_region)?,
+                ifib: parse_region(&p.rom.regions.ifib)?,
                 df_params,
             };
-            profiles.insert(p.id, cp);
+            if profiles.insert(p.id.clone(), cp).is_some() {
+                return Err(Error::Profile(format!("duplicate profile id '{}'", p.id)));
+            }
+        }
+        if !profiles.contains_key(&raw.default_profile) {
+            return Err(Error::Profile(format!(
+                "default_profile '{}' not found in profiles list",
+                raw.default_profile
+            )));
         }
         Ok(Self {
             default_id: raw.default_profile,
@@ -230,7 +286,7 @@ impl ProfileRegistry {
     }
 
     pub fn list_ids(&self) -> Vec<&str> {
-        self.profiles.keys().map(|s| s.as_str()).collect()
+        self.profiles.keys().map(String::as_str).collect()
     }
 }
 
@@ -246,40 +302,101 @@ impl ChipProfile {
     pub fn classify_addr(&self, addr: u32) -> Option<RomRegionKind> {
         for kind in [RomRegionKind::Df, RomRegionKind::If, RomRegionKind::Ifib] {
             let r = self.region_desc(kind);
-            if addr >= r.start && addr < r.start + r.size {
-                return Some(kind);
+            if let Some(end) = r.start.checked_add(r.size) {
+                if (r.start..end).contains(&addr) {
+                    return Some(kind);
+                }
             }
         }
         None
     }
 
-    pub fn chunk_srec(&self, image: &SrecImage, max_chunk: usize) -> Result<Vec<FlashChunk>> {
-        let step = max_chunk.clamp(self.rom_row_size, 256);
-        let mut chunks = Vec::new();
-        for reg in image.regions() {
-            let kind = self.classify_addr(reg.start).ok_or_else(|| {
-                Error::Profile(format!(
-                    "address 0x{:06X} outside profile regions",
-                    reg.start
-                ))
-            })?;
-            let rdesc = self.region_desc(kind);
-            if reg.end >= rdesc.start + rdesc.size {
-                return Err(Error::Profile(format!(
-                    "region 0x{:06X}..0x{:06X} exceeds {:?} bounds",
-                    reg.start, reg.end, kind
+    #[cfg(feature = "srec")]
+    pub fn validate_flash_image(&self, image: &SrecImage, chunks: &[FlashChunk]) -> Result<()> {
+        let has_if = chunks.iter().any(|c| c.region == RomRegionKind::If);
+        let has_ifib = chunks.iter().any(|c| c.region == RomRegionKind::Ifib);
+        if has_if != has_ifib {
+            return Err(Error::InvalidArg(
+                "SREC image must include both IF and IFIB regions when flashing firmware".into(),
+            ));
+        }
+        if has_ifib {
+            let expected = self.rom_valid_fw_magic.to_le_bytes();
+            let b0 = image.memory.get(&self.ifib.start).copied();
+            let b1 = self
+                .ifib
+                .start
+                .checked_add(1)
+                .and_then(|a| image.memory.get(&a).copied());
+            if b0 != Some(expected[0]) || b1 != Some(expected[1]) {
+                return Err(Error::InvalidArg(format!(
+                    "SREC IFIB missing valid firmware magic 0x{:04X} at 0x{:06X}",
+                    self.rom_valid_fw_magic, self.ifib.start
                 )));
             }
-            let aligned_start = reg.start - ((reg.start - rdesc.start) % self.rom_row_size as u32);
-            let aligned_end_excl = {
-                let raw_end = reg.end + 1;
-                let rem = (raw_end - rdesc.start) % self.rom_row_size as u32;
-                if rem == 0 {
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "srec")]
+    pub fn chunk_srec(&self, image: &SrecImage, max_chunk: usize) -> Result<Vec<FlashChunk>> {
+        let row = self.rom_row_size.clamp(1, 256);
+        if max_chunk < row {
+            return Err(Error::InvalidArg(format!(
+                "max_chunk {} is smaller than rom_row_size {}",
+                max_chunk, row
+            )));
+        }
+        let raw_step = max_chunk.min(256);
+        let step = (raw_step / row).max(1) * row;
+        let row_u32 = row as u32;
+
+        let mut merged: Vec<(RomRegionKind, u32, u32)> = Vec::new();
+        for reg in image.regions() {
+            let mut cur_start = reg.start;
+            while cur_start <= reg.end {
+                let kind = self.classify_addr(cur_start).ok_or_else(|| {
+                    Error::Profile(format!(
+                        "address 0x{:06X} outside profile regions",
+                        cur_start
+                    ))
+                })?;
+                let rdesc = self.region_desc(kind);
+                let region_end = rdesc
+                    .start
+                    .checked_add(rdesc.size)
+                    .ok_or_else(|| Error::Profile("profile region end overflow".into()))?;
+                let seg_end = reg.end.min(region_end - 1);
+                let aligned_start = cur_start - ((cur_start - rdesc.start) % row_u32);
+                let raw_end = seg_end
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Profile("region end + 1 overflow".into()))?;
+                let rem = (raw_end - rdesc.start) % row_u32;
+                let aligned_end_excl = if rem == 0 {
                     raw_end
                 } else {
-                    (raw_end + self.rom_row_size as u32 - rem).min(rdesc.start + rdesc.size)
+                    raw_end.saturating_add(row_u32 - rem).min(region_end)
+                };
+
+                if let Some(last) = merged.last_mut() {
+                    if last.0 == kind && aligned_start <= last.2 {
+                        last.2 = last.2.max(aligned_end_excl);
+                    } else {
+                        merged.push((kind, aligned_start, aligned_end_excl));
+                    }
+                } else {
+                    merged.push((kind, aligned_start, aligned_end_excl));
                 }
-            };
+
+                if seg_end == reg.end {
+                    break;
+                }
+                cur_start = region_end;
+            }
+        }
+
+        let mut chunks = Vec::new();
+        for (kind, aligned_start, aligned_end_excl) in merged {
             let mut cur = aligned_start;
             while cur < aligned_end_excl {
                 let len = ((aligned_end_excl - cur) as usize).min(step);

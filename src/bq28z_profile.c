@@ -94,9 +94,24 @@ void bq28z_profile_registry_init(bq28z_profile_registry_t *reg) {
 
 bq28z_status_t bq28z_profile_register(bq28z_profile_registry_t *reg,
                                       const bq28z_chip_profile_t *profile) {
+    size_t limit;
     if (!reg || !profile) { return BQ28Z_ERR_INVALID_ARG; }
-    for (size_t i = 0u; i < reg->count; ++i) {
-        if (reg->items[i] == profile) { return BQ28Z_OK; }
+    if (profile->rom_row_size == 0u || profile->rom_row_size > BQ28Z_ROM_ROW_MAX ||
+        profile->op_status_sec_shift > 30u || profile->normal_addr7 == 0u ||
+        profile->rom_addr7 == 0u) {
+        return BQ28Z_ERR_INVALID_ARG;
+    }
+    limit = (reg->count < BQ28Z_PROFILE_REGISTRY_MAX)
+                ? reg->count
+                : (size_t)BQ28Z_PROFILE_REGISTRY_MAX;
+    for (size_t i = 0u; i < limit; ++i) {
+        const bq28z_chip_profile_t *cur = reg->items[i];
+        if (cur == profile ||
+            (cur && cur->device_type == profile->device_type &&
+             cur->fw_version == profile->fw_version)) {
+            reg->items[i] = profile;
+            return BQ28Z_OK;
+        }
     }
     if (reg->count >= BQ28Z_PROFILE_REGISTRY_MAX) { return BQ28Z_ERR_OUT_OF_RANGE; }
     reg->items[reg->count++] = profile;
@@ -107,13 +122,21 @@ const bq28z_chip_profile_t *bq28z_profile_find(const bq28z_profile_registry_t *r
                                                uint16_t device_type,
                                                uint16_t fw_version) {
     if (reg) {
-        for (size_t i = 0u; i < reg->count; ++i) {
+        size_t limit = (reg->count < BQ28Z_PROFILE_REGISTRY_MAX)
+                           ? reg->count
+                           : (size_t)BQ28Z_PROFILE_REGISTRY_MAX;
+        const bq28z_chip_profile_t *wildcard = NULL;
+        for (size_t i = 0u; i < limit; ++i) {
             const bq28z_chip_profile_t *p = reg->items[i];
-            if (p && p->device_type == device_type &&
-                (p->fw_version == 0u || p->fw_version == fw_version)) {
+            if (!p || p->device_type != device_type) { continue; }
+            if (fw_version != 0u && p->fw_version == fw_version) {
                 return p;
             }
+            if (!wildcard && (p->fw_version == 0u || fw_version == 0u)) {
+                wildcard = p;
+            }
         }
+        if (wildcard) { return wildcard; }
     }
     if (device_type == k_profile_bq28z610_v017.device_type &&
         (fw_version == 0u || fw_version == k_profile_bq28z610_v017.fw_version)) {
@@ -124,7 +147,7 @@ const bq28z_chip_profile_t *bq28z_profile_find(const bq28z_profile_registry_t *r
 
 const bq28z_df_param_desc_t *bq28z_profile_get_df_param(
     const bq28z_chip_profile_t *profile, bq28z_df_param_id_t param_id) {
-    if (!profile || param_id >= BQ28Z_DF_PARAM_COUNT) { return NULL; }
+    if (!profile || (unsigned)param_id >= (unsigned)BQ28Z_DF_PARAM_COUNT) { return NULL; }
     return &profile->df_params[param_id];
 }
 

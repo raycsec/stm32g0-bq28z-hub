@@ -6,6 +6,7 @@ pub const PROTO_SOF1: u8 = 0x55;
 pub const PROTO_VER: u8 = 0x01;
 pub const PROTO_MAX_PAYLOAD: usize = 320;
 pub const PROTO_RESP_MASK: u8 = 0x80;
+const MAX_SYNC_DISCARD: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -74,13 +75,22 @@ pub fn encode_frame(cmd: u8, seq: u8, payload: &[u8]) -> Result<Vec<u8>> {
 
 pub fn read_frame<T: Transport>(transport: &mut T) -> Result<Frame> {
     let mut b = [0u8; 1];
-    loop {
+    let mut discarded = 0usize;
+    'sync: loop {
         transport.read_exact(&mut b)?;
-        if b[0] == PROTO_SOF0 {
+        while b[0] == PROTO_SOF0 {
             transport.read_exact(&mut b)?;
             if b[0] == PROTO_SOF1 {
-                break;
+                break 'sync;
             }
+            discarded += 1;
+            if discarded > MAX_SYNC_DISCARD {
+                return Err(Error::Protocol("SOF sync discard limit exceeded".into()));
+            }
+        }
+        discarded += 1;
+        if discarded > MAX_SYNC_DISCARD {
+            return Err(Error::Protocol("SOF sync discard limit exceeded".into()));
         }
     }
     let mut hdr = [0u8; 5];
@@ -131,7 +141,7 @@ mod tests {
     fn frame_roundtrip_and_crc() {
         let raw = encode_frame(Command::Ping as u8, 7, &[1, 2, 3, 4]).unwrap();
         let mut mock = MockTransport::new();
-        mock.push_rx(&[0x00, 0xFF]);
+        mock.push_rx(&[0x00, 0x55, 0xFF, 0xAA, 0xAA]);
         mock.push_rx(&raw);
         let parsed = read_frame(&mut mock).unwrap();
         assert_eq!(parsed.cmd, Command::Ping as u8);

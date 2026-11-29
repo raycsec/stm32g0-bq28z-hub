@@ -1,9 +1,15 @@
 use crate::error::{Error, Result};
-use crate::profile::{ChipProfile, ProfileRegistry, RomRegionKind};
-use crate::protocol::{encode_frame, read_frame, Command, PROTO_RESP_MASK};
+#[cfg(feature = "rom-ops")]
+use crate::profile::RomRegionKind;
+use crate::profile::{ChipProfile, ProfileRegistry};
+use crate::protocol::{encode_frame, read_frame, Command, PROTO_MAX_PAYLOAD, PROTO_RESP_MASK};
+#[cfg(feature = "rom-ops")]
 use crate::srec::SrecImage;
 use crate::transport::Transport;
 use serde::Serialize;
+use std::time::Duration;
+
+const MAX_STALE_FRAMES: usize = 4;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PingResponse {
@@ -90,6 +96,7 @@ pub struct Bq28zClient<T: Transport> {
     profile: ChipProfile,
     seq: u8,
     max_retries: usize,
+    max_payload: usize,
 }
 
 fn rd_u16(b: &[u8], off: usize) -> u16 {
@@ -109,6 +116,18 @@ fn rd_cstr(b: &[u8]) -> String {
     String::from_utf8_lossy(&b[..end]).trim_end().to_string()
 }
 
+fn is_idempotent(cmd: Command) -> bool {
+    matches!(
+        cmd,
+        Command::Ping
+            | Command::Handshake
+            | Command::GetInfo
+            | Command::GetExtStatus
+            | Command::ReadDf
+            | Command::RomDump
+    )
+}
+
 impl<T: Transport> Bq28zClient<T> {
     pub fn new(transport: T, profile: ChipProfile) -> Self {
         Self {
@@ -116,6 +135,7 @@ impl<T: Transport> Bq28zClient<T> {
             profile,
             seq: 0,
             max_retries: 2,
+            max_payload: PROTO_MAX_PAYLOAD,
         }
     }
 
@@ -130,39 +150,53 @@ impl<T: Transport> Bq28zClient<T> {
     }
 
     fn exchange(&mut self, cmd: Command, req_payload: &[u8]) -> Result<Vec<u8>> {
-        self.seq = self.seq.wrapping_add(1);
-        let seq = self.seq;
-        let frame_bytes = encode_frame(cmd as u8, seq, req_payload)?;
         let expected_resp_cmd = (cmd as u8) | PROTO_RESP_MASK;
+        let attempts = if is_idempotent(cmd) {
+            self.max_retries + 1
+        } else {
+            1
+        };
 
         let mut last_err = Error::Timeout;
-        for _ in 0..=self.max_retries {
+        for _ in 0..attempts {
+            self.seq = self.seq.wrapping_add(1);
+            let seq = self.seq;
+            let frame_bytes = encode_frame(cmd as u8, seq, req_payload)?;
             self.transport.write_all(&frame_bytes)?;
-            match read_frame(&mut self.transport) {
-                Ok(resp) => {
-                    if resp.seq != seq {
-                        return Err(Error::SeqMismatch {
-                            expected: seq,
-                            actual: resp.seq,
-                        });
+
+            let mut stale = 0usize;
+            loop {
+                match read_frame(&mut self.transport) {
+                    Ok(resp) => {
+                        if resp.seq != seq {
+                            stale += 1;
+                            if stale <= MAX_STALE_FRAMES {
+                                continue;
+                            }
+                            return Err(Error::SeqMismatch {
+                                expected: seq,
+                                actual: resp.seq,
+                            });
+                        }
+                        if resp.cmd != expected_resp_cmd {
+                            return Err(Error::Protocol(format!(
+                                "unexpected response cmd 0x{:02X} (expected 0x{:02X})",
+                                resp.cmd, expected_resp_cmd
+                            )));
+                        }
+                        if resp.payload.len() < 2 {
+                            return Err(Error::Protocol("response missing status header".into()));
+                        }
+                        let status = rd_i16(&resp.payload, 0);
+                        Error::from_device_status(status)?;
+                        return Ok(resp.payload[2..].to_vec());
                     }
-                    if resp.cmd != expected_resp_cmd {
-                        return Err(Error::Protocol(format!(
-                            "unexpected response cmd 0x{:02X} (expected 0x{:02X})",
-                            resp.cmd, expected_resp_cmd
-                        )));
+                    Err(e @ Error::CrcMismatch { .. }) | Err(e @ Error::Timeout) => {
+                        last_err = e;
+                        break;
                     }
-                    if resp.payload.len() < 2 {
-                        return Err(Error::Protocol("response missing status header".into()));
-                    }
-                    let status = rd_i16(&resp.payload, 0);
-                    Error::from_device_status(status)?;
-                    return Ok(resp.payload[2..].to_vec());
+                    Err(e) => return Err(e),
                 }
-                Err(e @ Error::CrcMismatch { .. }) | Err(e @ Error::Timeout) => {
-                    last_err = e;
-                }
-                Err(e) => return Err(e),
             }
         }
         Err(last_err)
@@ -188,16 +222,21 @@ impl<T: Transport> Bq28zClient<T> {
         if d.len() < 12 {
             return Err(Error::Protocol("short HANDSHAKE response".into()));
         }
-        Ok(HandshakeResponse {
+        let resp = HandshakeResponse {
             compiled_caps: rd_u32(&d, 0),
             active_caps: rd_u32(&d, 4),
             negotiated_max_payload: rd_u16(&d, 8),
             arena_bytes_claimed: rd_u16(&d, 10),
-        })
+        };
+        if resp.negotiated_max_payload >= 14 {
+            self.max_payload = (resp.negotiated_max_payload as usize).min(PROTO_MAX_PAYLOAD);
+        }
+        Ok(resp)
     }
 
     pub fn disconnect(&mut self) -> Result<()> {
         self.exchange(Command::Disconnect, &[])?;
+        self.max_payload = PROTO_MAX_PAYLOAD;
         Ok(())
     }
 
@@ -299,14 +338,30 @@ impl<T: Transport> Bq28zClient<T> {
     }
 
     pub fn read_df(&mut self, addr: u16, len: u16) -> Result<Vec<u8>> {
+        if len == 0 {
+            return Err(Error::InvalidArg("read_df len must be > 0".into()));
+        }
+        addr.checked_add(len - 1)
+            .ok_or_else(|| Error::InvalidArg("read_df end address overflow".into()))?;
+        let max_chunk = self.max_payload.saturating_sub(2).clamp(1, 256) as u16;
         let mut out = Vec::with_capacity(len as usize);
         let mut off = 0u16;
         while off < len {
-            let chunk = (len - off).min(256);
+            let chunk = (len - off).min(max_chunk);
+            let cur_addr = addr
+                .checked_add(off)
+                .ok_or_else(|| Error::InvalidArg("read_df address overflow".into()))?;
             let mut req = Vec::with_capacity(4);
-            req.extend_from_slice(&addr.wrapping_add(off).to_le_bytes());
+            req.extend_from_slice(&cur_addr.to_le_bytes());
             req.extend_from_slice(&chunk.to_le_bytes());
             let d = self.exchange(Command::ReadDf, &req)?;
+            if d.len() != chunk as usize {
+                return Err(Error::Protocol(format!(
+                    "READ_DF returned {} bytes (expected {})",
+                    d.len(),
+                    chunk
+                )));
+            }
             out.extend_from_slice(&d);
             off += chunk;
         }
@@ -315,11 +370,24 @@ impl<T: Transport> Bq28zClient<T> {
 
     #[cfg(feature = "df-write")]
     pub fn write_df(&mut self, addr: u16, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Err(Error::InvalidArg("write_df data must not be empty".into()));
+        }
+        let last_off = u16::try_from(data.len() - 1)
+            .map_err(|_| Error::InvalidArg("write_df length exceeds u16".into()))?;
+        addr.checked_add(last_off)
+            .ok_or_else(|| Error::InvalidArg("write_df end address overflow".into()))?;
+        let max_chunk = self.max_payload.saturating_sub(2).clamp(1, 256);
         let mut off = 0usize;
         while off < data.len() {
-            let chunk = (data.len() - off).min(256);
+            let chunk = (data.len() - off).min(max_chunk);
+            let off_u16 = u16::try_from(off)
+                .map_err(|_| Error::InvalidArg("write_df offset overflow".into()))?;
+            let cur_addr = addr
+                .checked_add(off_u16)
+                .ok_or_else(|| Error::InvalidArg("write_df address overflow".into()))?;
             let mut req = Vec::with_capacity(2 + chunk);
-            req.extend_from_slice(&(addr + off as u16).to_le_bytes());
+            req.extend_from_slice(&cur_addr.to_le_bytes());
             req.extend_from_slice(&data[off..off + chunk]);
             self.exchange(Command::WriteDf, &req)?;
             off += chunk;
@@ -342,8 +410,23 @@ impl<T: Transport> Bq28zClient<T> {
     }
 
     pub fn bus_recover(&mut self, attempt_rom_exit: bool) -> Result<bool> {
-        let d = self.exchange(Command::BusRecover, &[u8::from(attempt_rom_exit)])?;
-        Ok(d.first().copied().unwrap_or(0) != 0)
+        let prev_timeout = self
+            .transport
+            .timeout()
+            .unwrap_or_else(|| Duration::from_millis(1500));
+        if attempt_rom_exit {
+            let wait_ms = self.profile.timing_ms.rom_exit_delay.saturating_add(1500);
+            let _ = self
+                .transport
+                .set_timeout(Duration::from_millis(wait_ms as u64));
+        }
+        let res = self
+            .exchange(Command::BusRecover, &[u8::from(attempt_rom_exit)])
+            .map(|d| d.first().copied().unwrap_or(0) != 0);
+        if attempt_rom_exit {
+            let _ = self.transport.set_timeout(prev_timeout);
+        }
+        res
     }
 
     #[cfg(feature = "rom-ops")]
@@ -352,38 +435,82 @@ impl<T: Transport> Bq28zClient<T> {
         F: FnMut(usize, usize),
     {
         let regions = [RomRegionKind::Df, RomRegionKind::If, RomRegionKind::Ifib];
-        let total: usize = regions
-            .iter()
-            .map(|&r| self.profile.region_desc(r).size as usize)
-            .sum();
+        let total: usize = regions.iter().try_fold(0usize, |acc, &r| {
+            let sz = usize::try_from(self.profile.region_desc(r).size)
+                .map_err(|_| Error::Profile("ROM region size exceeds usize".into()))?;
+            acc.checked_add(sz)
+                .ok_or_else(|| Error::Profile("ROM total size overflow".into()))
+        })?;
+        let row = self.profile.rom_row_size;
+        if row == 0 || row > 253 || self.max_payload < 7 + row {
+            return Err(Error::Protocol(format!(
+                "negotiated max_payload {} too small for rom_row_size {}",
+                self.max_payload, row
+            )));
+        }
+        let max_dump = (((self.max_payload - 7).min(256) / row) * row) as u32;
         let mut done = 0usize;
         let mut img = SrecImage::new();
         img.header = Some(format!("dump.{}", self.profile.id));
         img.entry_point = Some(self.profile.if_region.start);
 
-        for kind in regions {
-            let rdesc = self.profile.region_desc(kind).clone();
-            let mut off = 0u32;
-            while off < rdesc.size {
-                let chunk = (rdesc.size - off).min(256) as u16;
-                let mut req = Vec::with_capacity(7);
-                req.push(kind as u8);
-                req.extend_from_slice(&off.to_le_bytes());
-                req.extend_from_slice(&chunk.to_le_bytes());
-                let resp = self.exchange(Command::RomDump, &req)?;
-                if resp.len() < 5 {
-                    return Err(Error::Protocol("short ROM_DUMP response".into()));
+        let prev_timeout = self
+            .transport
+            .timeout()
+            .unwrap_or_else(|| Duration::from_millis(1500));
+        let dump_ms = self
+            .profile
+            .timing_ms
+            .rom_enter_delay
+            .saturating_mul(2)
+            .saturating_add(2500);
+        let _ = self
+            .transport
+            .set_timeout(Duration::from_millis(dump_ms as u64));
+
+        let res = (|| -> Result<SrecImage> {
+            for kind in regions {
+                let rdesc = self.profile.region_desc(kind).clone();
+                let mut off = 0u32;
+                while off < rdesc.size {
+                    let chunk = (rdesc.size - off).min(max_dump) as u16;
+                    let mut req = Vec::with_capacity(7);
+                    req.push(kind as u8);
+                    req.extend_from_slice(&off.to_le_bytes());
+                    req.extend_from_slice(&chunk.to_le_bytes());
+                    let resp = self.exchange(Command::RomDump, &req)?;
+                    if resp.len() != 5 + chunk as usize {
+                        return Err(Error::Protocol(format!(
+                            "ROM_DUMP returned {} data bytes (expected {})",
+                            resp.len().saturating_sub(5),
+                            chunk
+                        )));
+                    }
+                    let expected_addr = rdesc.start.checked_add(off).ok_or_else(|| {
+                        Error::Protocol("ROM_DUMP expected address overflow".into())
+                    })?;
+                    let addr = rd_u32(&resp, 1);
+                    if resp[0] != kind as u8 || addr != expected_addr {
+                        return Err(Error::Protocol(format!(
+                            "ROM_DUMP header mismatch: region={} addr=0x{:06X}",
+                            resp[0], addr
+                        )));
+                    }
+                    for (i, &b) in resp[5..].iter().enumerate() {
+                        let a = addr
+                            .checked_add(i as u32)
+                            .ok_or_else(|| Error::Protocol("ROM_DUMP address overflow".into()))?;
+                        img.memory.insert(a, b);
+                    }
+                    off += chunk as u32;
+                    done += chunk as usize;
+                    on_progress(done, total);
                 }
-                let addr = rd_u32(&resp, 1);
-                for (i, &b) in resp[5..].iter().enumerate() {
-                    img.memory.insert(addr + i as u32, b);
-                }
-                off += chunk as u32;
-                done += chunk as usize;
-                on_progress(done, total);
             }
-        }
-        Ok(img)
+            Ok(img)
+        })();
+        let _ = self.transport.set_timeout(prev_timeout);
+        res
     }
 
     #[cfg(feature = "rom-ops")]
@@ -396,37 +523,68 @@ impl<T: Transport> Bq28zClient<T> {
     where
         F: FnMut(usize, usize),
     {
-        let chunks = self.profile.chunk_srec(image, 256)?;
+        let row = self.profile.rom_row_size;
+        if row == 0 || row > 256 || self.max_payload < 5 + row {
+            return Err(Error::Protocol(format!(
+                "negotiated max_payload {} too small for rom_row_size {}",
+                self.max_payload, row
+            )));
+        }
+        let max_chunk = (self.max_payload - 5).min(256);
+        let chunks = self.profile.chunk_srec(image, max_chunk)?;
         if chunks.is_empty() {
             return Err(Error::InvalidArg(
                 "SREC image contains no programmable data".into(),
             ));
         }
+        self.profile.validate_flash_image(image, &chunks)?;
         let has_df = chunks.iter().any(|c| c.region == RomRegionKind::Df);
         let has_if = chunks
             .iter()
             .any(|c| c.region == RomRegionKind::If || c.region == RomRegionKind::Ifib);
-        let erase_flags = (u8::from(has_df)) | (u8::from(has_if) << 1);
-        self.exchange(Command::RomFlashBegin, &[erase_flags])?;
+        let erase_flags = u8::from(has_df) | (u8::from(has_if) << 1);
 
-        let total: usize = chunks.iter().map(|c| c.data.len()).sum();
-        let mut done = 0usize;
+        let t = &self.profile.timing_ms;
+        let long_ms = t
+            .rom_enter_delay
+            .saturating_add(t.rom_page_erase_delay.saturating_mul(3))
+            .saturating_add(t.rom_df_mass_erase_delay)
+            .saturating_add(t.rom_if_mass_erase_delay)
+            .saturating_add(t.rom_exit_delay)
+            .saturating_add(2500);
+        let prev_timeout = self
+            .transport
+            .timeout()
+            .unwrap_or_else(|| Duration::from_millis(1500));
+        let _ = self
+            .transport
+            .set_timeout(Duration::from_millis(long_ms as u64));
 
-        for chunk in &chunks {
-            let mut req = Vec::with_capacity(5 + chunk.data.len());
-            req.push(chunk.region as u8);
-            req.extend_from_slice(&chunk.addr.to_le_bytes());
-            req.extend_from_slice(&chunk.data);
-            if let Err(e) = self.exchange(Command::RomFlashData, &req) {
-                let _ = self.exchange(Command::RomAbort, &[]);
-                return Err(e);
+        let res = (|| -> Result<()> {
+            self.exchange(Command::RomFlashBegin, &[erase_flags])?;
+
+            let total: usize = chunks.iter().map(|c| c.data.len()).sum();
+            let mut done = 0usize;
+
+            for chunk in &chunks {
+                let mut req = Vec::with_capacity(5 + chunk.data.len());
+                req.push(chunk.region as u8);
+                req.extend_from_slice(&chunk.addr.to_le_bytes());
+                req.extend_from_slice(&chunk.data);
+                if let Err(e) = self.exchange(Command::RomFlashData, &req) {
+                    let _ = self.exchange(Command::RomAbort, &[]);
+                    return Err(e);
+                }
+                done += chunk.data.len();
+                on_progress(done, total);
             }
-            done += chunk.data.len();
-            on_progress(done, total);
-        }
 
-        self.exchange(Command::RomFlashEnd, &[u8::from(exit_to_fw)])?;
-        Ok(())
+            self.exchange(Command::RomFlashEnd, &[u8::from(exit_to_fw)])?;
+            Ok(())
+        })();
+
+        let _ = self.transport.set_timeout(prev_timeout);
+        res
     }
 
     pub fn read_voltage_mv(&mut self) -> Result<u16> {
@@ -442,7 +600,21 @@ impl<T: Transport> Bq28zClient<T> {
     }
 
     pub fn read_cycle_count(&mut self) -> Result<u16> {
-        let b = self.read_df(0x4240, 2)?;
+        let addr = self
+            .profile
+            .df_params
+            .get("cycle_count")
+            .map(|p| p.addr)
+            .ok_or_else(|| {
+                Error::Profile(format!(
+                    "profile '{}' does not define 'cycle_count' DF parameter",
+                    self.profile.id
+                ))
+            })?;
+        let b = self.read_df(addr, 2)?;
+        if b.len() < 2 {
+            return Err(Error::Protocol("short cycle_count response".into()));
+        }
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 

@@ -1,5 +1,14 @@
 #include "bq28z/bq28z_proto.h"
+#include "internal/bq28z_internal.h"
 #include <string.h>
+
+BQ28Z_STATIC_ASSERT(BQ28Z_PROTO_MAX_PAYLOAD >= 64u, proto_max_payload_min);
+#if BQ28Z_ENABLE_EXT_STATUS
+BQ28Z_STATIC_ASSERT(BQ28Z_PROTO_MAX_PAYLOAD >= 129u, proto_ext_status_payload_min);
+#endif
+#if BQ28Z_ENABLE_ROM_DUMP
+BQ28Z_STATIC_ASSERT(BQ28Z_PROTO_MAX_PAYLOAD >= 39u, proto_rom_dump_payload_min);
+#endif
 
 static void wr_u16_le(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
@@ -31,14 +40,25 @@ static uint32_t rd_u32_le(const uint8_t *p) {
 #if BQ28Z_USE_HW_CRC && defined(STM32G0B1xx)
 #include "stm32g0xx_hal.h"
 uint16_t bq28z_proto_crc16(const uint8_t *data, size_t len) {
-    /* STM32G0B1 programmable CRC unit: poly 0x1021, 16-bit, init 0xFFFF */
+    uint32_t primask;
+    uint16_t res;
+    if (!data && len > 0u) { return 0xFFFFu; }
+    primask = __get_PRIMASK();
+    __disable_irq();
+    __HAL_RCC_CRC_CLK_ENABLE();
+    /* RM0444 s14.3.2: set 16-bit polysize first, then POL/INIT, then trigger RESET */
+    CRC->CR   = CRC_CR_POLYSIZE_0;
     CRC->POL  = 0x1021u;
     CRC->INIT = 0xFFFFu;
-    CRC->CR   = CRC_CR_POLYSIZE_0 | CRC_CR_RESET;
+    CRC->CR  |= CRC_CR_RESET;
     for (size_t i = 0u; i < len; ++i) {
         *((volatile uint8_t *)&CRC->DR) = data[i];
     }
-    return (uint16_t)(CRC->DR & 0xFFFFu);
+    res = (uint16_t)(CRC->DR & 0xFFFFu);
+    if (primask == 0u) {
+        __enable_irq();
+    }
+    return res;
 }
 #else
 /* Nibble-table CRC16-CCITT (32 B .rodata instead of 512 B full table) */
@@ -49,6 +69,7 @@ static const uint16_t k_crc16_nibble[16] = {
 
 uint16_t bq28z_proto_crc16(const uint8_t *data, size_t len) {
     uint16_t crc = 0xFFFFu;
+    if (!data && len > 0u) { return crc; }
     for (size_t i = 0u; i < len; ++i) {
         crc = (uint16_t)((crc << 4u) ^ k_crc16_nibble[((crc >> 12u) ^ (data[i] >> 4u)) & 0x0Fu]);
         crc = (uint16_t)((crc << 4u) ^ k_crc16_nibble[((crc >> 12u) ^ (data[i] & 0x0Fu)) & 0x0Fu]);
@@ -68,7 +89,7 @@ void bq28z_proto_session_init(bq28z_proto_session_t *sess,
 void bq28z_proto_session_release(bq28z_proto_session_t *sess) {
     if (!sess) { return; }
     if (sess->shared_arena && sess->arena_claimed > 0u) {
-        memset(sess->shared_arena, 0, sess->arena_claimed);
+        bq28z_secure_zero(sess->shared_arena, sess->arena_claimed);
     }
     sess->active = false;
     sess->negotiated_caps = 0u;
@@ -121,6 +142,9 @@ bool bq28z_proto_parser_feed(bq28z_proto_parser_t *p, uint8_t byte,
                 uint16_t calc_crc = bq28z_proto_crc16(&p->raw[2], 5u + plen);
                 p->state = 0u;
                 if (got_crc != calc_crc) {
+                    if (p->raw[3] == (uint8_t)BQ28Z_CMD_UNLOCK) {
+                        bq28z_secure_zero(p->raw, sizeof(p->raw));
+                    }
                     return false;
                 }
                 out_frame->ver = p->raw[2];
@@ -129,6 +153,9 @@ bool bq28z_proto_parser_feed(bq28z_proto_parser_t *p, uint8_t byte,
                 out_frame->len = plen;
                 if (plen > 0u) {
                     memcpy(out_frame->payload, &p->raw[BQ28Z_PROTO_HDR_LEN], plen);
+                }
+                if (out_frame->cmd == (uint8_t)BQ28Z_CMD_UNLOCK) {
+                    bq28z_secure_zero(p->raw, sizeof(p->raw));
                 }
                 return true;
             }
@@ -144,7 +171,8 @@ size_t bq28z_proto_encode(uint8_t cmd, uint8_t seq,
                           uint8_t *out_buf, size_t out_cap) {
     size_t total = (size_t)BQ28Z_PROTO_HDR_LEN + payload_len + BQ28Z_PROTO_CRC_LEN;
     uint16_t crc;
-    if (!out_buf || payload_len > BQ28Z_PROTO_MAX_PAYLOAD || out_cap < total) {
+    if (!out_buf || (!payload && payload_len > 0u) ||
+        payload_len > BQ28Z_PROTO_MAX_PAYLOAD || out_cap < total) {
         return 0u;
     }
     out_buf[0] = BQ28Z_PROTO_SOF0;
@@ -153,7 +181,7 @@ size_t bq28z_proto_encode(uint8_t cmd, uint8_t seq,
     out_buf[3] = cmd;
     out_buf[4] = seq;
     wr_u16_le(&out_buf[5], payload_len);
-    if (payload_len > 0u && payload) {
+    if (payload_len > 0u) {
         memmove(&out_buf[BQ28Z_PROTO_HDR_LEN], payload, payload_len);
     }
     crc = bq28z_proto_crc16(&out_buf[2], 5u + payload_len);
@@ -173,7 +201,7 @@ static bq28z_status_t dump_collect_cb(bq28z_rom_region_t region, uint32_t addr,
     dump_collect_ctx_t *c = (dump_collect_ctx_t *)u;
     (void)region;
     (void)addr;
-    if (c->written + len > c->cap) {
+    if (len > c->cap - c->written) {
         return BQ28Z_ERR_OUT_OF_RANGE;
     }
     memcpy(&c->dst[c->written], data, len);
@@ -192,28 +220,77 @@ static uint16_t required_arena_for_caps(uint32_t caps) {
     return 64u;
 }
 
+static uint32_t required_cap_for_cmd(uint8_t cmd) {
+    switch ((bq28z_proto_cmd_t)cmd) {
+        case BQ28Z_CMD_GET_INFO:        return BQ28Z_CAP_INFO;
+        case BQ28Z_CMD_GET_EXT_STATUS:  return BQ28Z_CAP_EXT_STATUS;
+        case BQ28Z_CMD_UNLOCK:
+        case BQ28Z_CMD_SEAL:
+        case BQ28Z_CMD_RESET:           return BQ28Z_CAP_SECURITY;
+        case BQ28Z_CMD_READ_DF:         return BQ28Z_CAP_DF_READ;
+        case BQ28Z_CMD_WRITE_DF:
+        case BQ28Z_CMD_SET_PARAM:       return BQ28Z_CAP_DF_WRITE;
+        case BQ28Z_CMD_ROM_DUMP:        return BQ28Z_CAP_ROM_DUMP;
+        case BQ28Z_CMD_ROM_FLASH_BEGIN:
+        case BQ28Z_CMD_ROM_FLASH_DATA:
+        case BQ28Z_CMD_ROM_FLASH_END:
+        case BQ28Z_CMD_ROM_ABORT:       return BQ28Z_CAP_ROM_FLASH;
+        default:                        return 0u;
+    }
+}
+
 size_t bq28z_proto_dispatch_session(bq28z_ctx_t *ctx, bq28z_proto_session_t *sess,
                                     const bq28z_proto_frame_t *req,
                                     uint8_t *resp_buf, size_t resp_cap) {
-    uint8_t pay[BQ28Z_PROTO_MAX_PAYLOAD];
+    uint8_t *pay;
     uint16_t pay_len = 2u;
+    uint16_t max_pay = (uint16_t)BQ28Z_PROTO_MAX_PAYLOAD;
     bq28z_status_t st = BQ28Z_ERR_UNSUPPORTED;
     uint8_t resp_cmd;
 
-    if (!ctx || !req || !resp_buf) { return 0u; }
+    if (!bq28z_ctx_is_valid(ctx) || !req || !resp_buf ||
+        resp_cap < (size_t)BQ28Z_PROTO_HDR_LEN + 2u + BQ28Z_PROTO_CRC_LEN) {
+        return 0u;
+    }
+    /* Encode response payload in-place inside resp_buf to save 320 B Cortex-M0+ stack */
+    pay = &resp_buf[BQ28Z_PROTO_HDR_LEN];
+    if (resp_cap < (size_t)BQ28Z_PROTO_HDR_LEN + max_pay + BQ28Z_PROTO_CRC_LEN) {
+        max_pay = (uint16_t)(resp_cap - BQ28Z_PROTO_HDR_LEN - BQ28Z_PROTO_CRC_LEN);
+    }
     resp_cmd = (uint8_t)(req->cmd | BQ28Z_PROTO_RESP_MASK);
 
-    /* If a session object is bound, reject non-handshake/ping commands before handshake */
-    if (sess && !sess->active &&
+    if (req->len > BQ28Z_PROTO_MAX_PAYLOAD) {
+        wr_i16_le(&pay[0], (int16_t)BQ28Z_ERR_OUT_OF_RANGE);
+        return bq28z_proto_encode(resp_cmd, req->seq, pay, 2u, resp_buf, resp_cap);
+    }
+
+    /* If a session object is bound, enforce handshake, negotiated caps, and max payload */
+    if (sess &&
         req->cmd != (uint8_t)BQ28Z_CMD_PING &&
         req->cmd != (uint8_t)BQ28Z_CMD_HANDSHAKE &&
         req->cmd != (uint8_t)BQ28Z_CMD_DISCONNECT) {
-        wr_i16_le(&pay[0], (int16_t)BQ28Z_ERR_NO_SESSION);
-        return bq28z_proto_encode(resp_cmd, req->seq, pay, 2u, resp_buf, resp_cap);
+        uint32_t need_cap;
+        if (!sess->active) {
+            wr_i16_le(&pay[0], (int16_t)BQ28Z_ERR_NO_SESSION);
+            return bq28z_proto_encode(resp_cmd, req->seq, pay, 2u, resp_buf, resp_cap);
+        }
+        need_cap = required_cap_for_cmd(req->cmd);
+        if (need_cap != 0u && (sess->negotiated_caps & need_cap) == 0u) {
+            wr_i16_le(&pay[0], (int16_t)BQ28Z_ERR_UNSUPPORTED);
+            return bq28z_proto_encode(resp_cmd, req->seq, pay, 2u, resp_buf, resp_cap);
+        }
+        if (sess->negotiated_max_payload > 0u && sess->negotiated_max_payload < max_pay) {
+            max_pay = sess->negotiated_max_payload;
+        }
+        if (req->len > max_pay) {
+            wr_i16_le(&pay[0], (int16_t)BQ28Z_ERR_OUT_OF_RANGE);
+            return bq28z_proto_encode(resp_cmd, req->seq, pay, 2u, resp_buf, resp_cap);
+        }
     }
 
     switch ((bq28z_proto_cmd_t)req->cmd) {
         case BQ28Z_CMD_PING:
+            if (max_pay < 7u) { st = BQ28Z_ERR_OUT_OF_RANGE; break; }
             st = BQ28Z_OK;
             pay[2] = BQ28Z_PROTO_VER;
             wr_u16_le(&pay[3], ctx->profile->device_type);
@@ -222,18 +299,25 @@ size_t bq28z_proto_dispatch_session(bq28z_ctx_t *ctx, bq28z_proto_session_t *ses
             break;
 
         case BQ28Z_CMD_HANDSHAKE: {
+            if (max_pay < 14u) { st = BQ28Z_ERR_OUT_OF_RANGE; break; }
             uint32_t compiled = bq28z_get_compiled_caps();
             uint32_t wanted = (req->len >= 4u) ? rd_u32_le(&req->payload[0]) : compiled;
             uint16_t wanted_pay = (req->len >= 6u) ? rd_u16_le(&req->payload[4])
                                                    : (uint16_t)BQ28Z_PROTO_MAX_PAYLOAD;
             uint32_t active = compiled & wanted;
+            if (wanted_pay > 0u && wanted_pay < 14u) { st = BQ28Z_ERR_OUT_OF_RANGE; break; }
+            if (sess && sess->shared_arena && sess->arena_cap < 14u) {
+                st = BQ28Z_ERR_OUT_OF_RANGE;
+                break;
+            }
             uint16_t need = required_arena_for_caps(active);
-            if (wanted_pay < need) { need = wanted_pay; }
+            if (wanted_pay > 0u && wanted_pay < need) { need = wanted_pay; }
             if (need > BQ28Z_PROTO_MAX_PAYLOAD) { need = BQ28Z_PROTO_MAX_PAYLOAD; }
             if (sess) {
                 if (sess->shared_arena && need > sess->arena_cap) {
                     need = (uint16_t)sess->arena_cap;
                 }
+                if (need < 14u) { st = BQ28Z_ERR_OUT_OF_RANGE; break; }
                 sess->active = true;
                 sess->negotiated_caps = active;
                 sess->negotiated_max_payload = need;
@@ -255,6 +339,7 @@ size_t bq28z_proto_dispatch_session(bq28z_ctx_t *ctx, bq28z_proto_session_t *ses
 
 #if BQ28Z_ENABLE_INFO
         case BQ28Z_CMD_GET_INFO: {
+            if (max_pay < 48u) { st = BQ28Z_ERR_OUT_OF_RANGE; break; }
             bq28z_std_info_t info;
             st = bq28z_info_read_std(ctx, &info);
             if (st == BQ28Z_OK) {
@@ -290,6 +375,7 @@ size_t bq28z_proto_dispatch_session(bq28z_ctx_t *ctx, bq28z_proto_session_t *ses
 
 #if BQ28Z_ENABLE_EXT_STATUS
         case BQ28Z_CMD_GET_EXT_STATUS: {
+            if (max_pay < 129u) { st = BQ28Z_ERR_OUT_OF_RANGE; break; }
             bq28z_ext_status_t ext;
             st = bq28z_info_read_ext_status(ctx, &ext);
             if (st == BQ28Z_OK) {
@@ -339,7 +425,7 @@ size_t bq28z_proto_dispatch_session(bq28z_ctx_t *ctx, bq28z_proto_session_t *ses
 
 #if BQ28Z_ENABLE_SECURITY
         case BQ28Z_CMD_UNLOCK:
-            if (req->len < 9u) {
+            if (req->len < 9u || req->payload[8] < 1u || req->payload[8] > 3u) {
                 st = BQ28Z_ERR_INVALID_ARG;
             } else {
                 uint32_t uk = rd_u32_le(&req->payload[0]);
@@ -349,11 +435,15 @@ size_t bq28z_proto_dispatch_session(bq28z_ctx_t *ctx, bq28z_proto_session_t *ses
                 if (mode == 1u) { st = bq28z_sec_unseal(ctx, uk); }
                 else if (mode == 2u) { st = bq28z_sec_full_access(ctx, fk); }
                 else { st = bq28z_sec_unlock_full(ctx, uk, fk); }
+                bq28z_secure_zero(&uk, sizeof(uk));
+                bq28z_secure_zero(&fk, sizeof(fk));
 #if BQ28Z_ENABLE_INFO
                 (void)bq28z_info_read_op_status(ctx, NULL, &sec);
 #endif
-                pay[2] = (uint8_t)sec;
-                pay_len = 3u;
+                if (max_pay >= 3u) {
+                    pay[2] = (uint8_t)sec;
+                    pay_len = 3u;
+                }
             }
             break;
 
@@ -373,7 +463,8 @@ size_t bq28z_proto_dispatch_session(bq28z_ctx_t *ctx, bq28z_proto_session_t *ses
             } else {
                 uint16_t addr = rd_u16_le(&req->payload[0]);
                 uint16_t len = rd_u16_le(&req->payload[2]);
-                if (len == 0u || len > (BQ28Z_PROTO_MAX_PAYLOAD - 2u)) {
+                uint16_t lim = (max_pay > 2u) ? (uint16_t)(max_pay - 2u) : 0u;
+                if (len == 0u || len > lim) {
                     st = BQ28Z_ERR_OUT_OF_RANGE;
                 } else {
                     st = bq28z_df_read(ctx, addr, &pay[2], len);
@@ -412,11 +503,13 @@ size_t bq28z_proto_dispatch_session(bq28z_ctx_t *ctx, bq28z_proto_session_t *ses
                 bq28z_rom_region_t reg = (bq28z_rom_region_t)req->payload[0];
                 uint32_t off = rd_u32_le(&req->payload[1]);
                 uint16_t len = rd_u16_le(&req->payload[5]);
+                uint16_t max_dump = (max_pay > 7u) ? (uint16_t)(max_pay - 7u) : 0u;
                 const bq28z_rom_region_desc_t *rd = bq28z_profile_get_rom_region(ctx->profile, reg);
-                if (!rd || len == 0u || len > 256u) {
+                if (max_dump > 256u) { max_dump = 256u; }
+                if (!rd || len == 0u || len > max_dump) {
                     st = BQ28Z_ERR_OUT_OF_RANGE;
                 } else {
-                    dump_collect_ctx_t dc = { &pay[7], 256u, 0u };
+                    dump_collect_ctx_t dc = { &pay[7], (size_t)max_dump, 0u };
                     st = bq28z_rom_dump(ctx, reg, off, len, dump_collect_cb, &dc);
                     if (st == BQ28Z_OK) {
                         pay[2] = (uint8_t)reg;
@@ -472,8 +565,10 @@ size_t bq28z_proto_dispatch_session(bq28z_ctx_t *ctx, bq28z_proto_session_t *ses
 #else
             st = bq28z_bus_recover(ctx);
 #endif
-            pay[2] = in_rom ? 1u : 0u;
-            pay_len = 3u;
+            if (max_pay >= 3u) {
+                pay[2] = in_rom ? 1u : 0u;
+                pay_len = 3u;
+            }
             break;
         }
 
@@ -482,6 +577,10 @@ size_t bq28z_proto_dispatch_session(bq28z_ctx_t *ctx, bq28z_proto_session_t *ses
             break;
     }
 
+    if (pay_len > max_pay) {
+        if (st == BQ28Z_OK) { st = BQ28Z_ERR_OUT_OF_RANGE; }
+        pay_len = 2u;
+    }
     wr_i16_le(&pay[0], (int16_t)st);
     return bq28z_proto_encode(resp_cmd, req->seq, pay, pay_len, resp_buf, resp_cap);
 }

@@ -3,6 +3,8 @@ name = "bq28z-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 description = "CLI utility for STM32G0B1 bq28z610 v0.17 hub and multi-gauge SREC/FlashStream tooling"
 
 [[bin]]

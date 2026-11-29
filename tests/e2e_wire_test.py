@@ -24,6 +24,8 @@ CMD_ROM_FLASH_DATA = 0x0C
 CMD_ROM_FLASH_END = 0x0D
 CMD_ROM_ABORT = 0x0E
 CMD_BUS_RECOVER = 0x0F
+CMD_HANDSHAKE = 0x10
+CMD_DISCONNECT = 0x11
 
 
 def crc16_ccitt(data: bytes) -> int:
@@ -51,15 +53,23 @@ def read_exact(stream, n: int) -> bytes:
     return bytes(buf)
 
 
-def exchange(proc, cmd: int, seq: int, payload: bytes = b"") -> bytes:
-    proc.stdin.write(encode_frame(cmd, seq, payload))
+def exchange(proc, cmd: int, seq: int, payload: bytes = b"", prefix_noise: bytes = b"") -> bytes:
+    proc.stdin.write(prefix_noise + encode_frame(cmd, seq, payload))
     proc.stdin.flush()
-    while True:
-        b0 = read_exact(proc.stdout, 1)
-        if b0 == b"\xAA":
-            b1 = read_exact(proc.stdout, 1)
-            if b1 == b"\x55":
+    synced = False
+    discarded = 0
+    while not synced:
+        b = read_exact(proc.stdout, 1)
+        while b == b"\xAA":
+            b = read_exact(proc.stdout, 1)
+            if b == b"\x55":
+                synced = True
                 break
+            discarded += 1
+            assert discarded <= 4096, "SOF sync discard limit exceeded"
+        if not synced:
+            discarded += 1
+            assert discarded <= 4096, "SOF sync discard limit exceeded" 
     hdr = read_exact(proc.stdout, 5)
     ver, rcmd, rseq, rlen = struct.unpack("<BBBH", hdr)
     assert ver == VER
@@ -87,9 +97,17 @@ def parse_srec(text: str) -> dict:
         csum = (~sum(raw[:-1]) & 0xFF)
         assert csum == raw[-1], f"SREC checksum error: {line}"
         body = raw[1:-1]
-        if rtype == "S2":
+        if rtype == "S1":
+            addr = (body[0] << 8) | body[1]
+            for i, b in enumerate(body[2:]):
+                mem[addr + i] = b
+        elif rtype == "S2":
             addr = (body[0] << 16) | (body[1] << 8) | body[2]
             for i, b in enumerate(body[3:]):
+                mem[addr + i] = b
+        elif rtype == "S3":
+            addr = (body[0] << 24) | (body[1] << 16) | (body[2] << 8) | body[3]
+            for i, b in enumerate(body[4:]):
                 mem[addr + i] = b
     return mem
 
@@ -129,17 +147,24 @@ def main():
     seq = 0
     try:
         seq += 1
-        d = exchange(proc, CMD_PING, seq)
+        d = exchange(proc, CMD_PING, seq, prefix_noise=b"\x00\x55\xFF\xAA\xAA")
         pver, dev_type, fw_ver = struct.unpack("<BHH", d)
         assert (pver, dev_type, fw_ver) == (1, 0x2610, 0x0017)
-        print(f"[PASS] E2E PING: dev=0x{dev_type:04X} fw=0x{fw_ver:04X}")
+        print(f"[PASS] E2E PING (with 0xAA 0xAA noise resync): dev=0x{dev_type:04X} fw=0x{fw_ver:04X}")
+
+        seq += 1
+        hs = exchange(proc, CMD_HANDSHAKE, seq, struct.pack("<IH", 0xFF, 320))
+        compiled_caps, active_caps, max_pay, arena_claimed = struct.unpack("<IIHH", hs)
+        assert compiled_caps != 0 and active_caps == compiled_caps and max_pay == 320 and arena_claimed > 0
+        print(f"[PASS] E2E HANDSHAKE: caps=0x{active_caps:02X} max_payload={max_pay} arena={arena_claimed}")
 
         seq += 1
         d = exchange(proc, CMD_GET_INFO, seq)
         assert len(d) == 46
-        fields = struct.unpack("<hHHHhHHHHHHHHhHhHhhHHHH", d)
-        assert fields[3] == 7840 and fields[20] == 78 and fields[22] == 4400
-        print(f"[PASS] E2E SEALED GET_INFO: V={fields[3]}mV RSOC={fields[20]}% DesignCap={fields[22]}mAh")
+        fields = struct.unpack("<hHHHHhHHHHHHhHhHhHHHHHH", d)
+        assert fields[3] == 7840 and fields[5] == -120 and fields[8] == 2000 and fields[9] == 8400
+        assert fields[20] == 78 and fields[22] == 4400
+        print(f"[PASS] E2E SEALED GET_INFO: V={fields[3]}mV I={fields[5]}mA ChgV={fields[9]}mV RSOC={fields[20]}%")
 
         seq += 1
         d = exchange(proc, CMD_GET_EXT_STATUS, seq)
@@ -216,6 +241,7 @@ def main():
                 chunk_len = min(256, (hi - base) - off)
                 seq = (seq + 1) & 0xFF
                 resp = exchange(proc, CMD_ROM_DUMP, seq, struct.pack("<BIH", rid, off, chunk_len))
+                assert len(resp) == 5 + chunk_len, f"ROM_DUMP len {len(resp)} != {5 + chunk_len}"
                 r_rid, r_addr = struct.unpack("<BI", resp[:5])
                 assert r_rid == rid and r_addr == base + off
                 for i, b in enumerate(resp[5:]):
@@ -226,7 +252,7 @@ def main():
         assert mismatches == 0, f"Found {mismatches} byte mismatches after ROM_DUMP!"
         print(f"[PASS] E2E ROM_DUMP byte-exact match: {len(srec_mem)}/{len(srec_mem)} bytes identical (0 mismatches)")
 
-        # Recover back to normal mode, test RESET & SEAL
+        # Recover back to normal mode, test RESET, SEAL & DISCONNECT
         seq = (seq + 1) & 0xFF
         in_rom = exchange(proc, CMD_BUS_RECOVER, seq, b"\x01")[0]
         assert in_rom == 0
@@ -234,7 +260,9 @@ def main():
         exchange(proc, CMD_RESET, seq)
         seq = (seq + 1) & 0xFF
         exchange(proc, CMD_SEAL, seq)
-        print("[PASS] E2E BUS_RECOVER + RESET + SEAL")
+        seq = (seq + 1) & 0xFF
+        exchange(proc, CMD_DISCONNECT, seq)
+        print("[PASS] E2E BUS_RECOVER + RESET + SEAL + DISCONNECT")
     finally:
         proc.kill()
         proc.wait()
