@@ -107,7 +107,8 @@ bq28z_status_t bq28z_init(bq28z_ctx_t *ctx, const bq28z_hal_t *hal,
     }
     prof = profile ? profile : bq28z_profile_bq28z610_v017();
     if (!prof || prof->rom_row_size == 0u || prof->rom_row_size > BQ28Z_ROM_ROW_MAX ||
-        prof->op_status_sec_shift >= 32u) {
+        prof->op_status_sec_shift > 30u || prof->normal_addr7 == 0u ||
+        prof->rom_addr7 == 0u) {
         return BQ28Z_ERR_INVALID_ARG;
     }
     memset(ctx, 0, sizeof(*ctx));

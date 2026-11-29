@@ -4,6 +4,7 @@ version = "0.2.0"
 edition = "2021"
 rust-version = "1.87"
 license = "MIT"
+repository = "https://github.com/raycsec/stm32g0-bq28z-hub"
 
 [dependencies]
 bq28z-core = { path = "../../client/crates/bq28z-core", features = ["serial"] }

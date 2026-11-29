@@ -14,6 +14,8 @@
 - Hoisted `mock_bq28z610` with exported `PUBLIC` include directory to root `CMakeLists.txt` for `BQ28Z_BUILD_TESTS=OFF` example builds.
 - Enabled binary stdio (`_setmode(_O_BINARY)`) on Windows in `tests/c/host_sim.c` to prevent `0x1A` EOF truncation.
 - Resolved Rust `clippy -D warnings` lints (`is_multiple_of`, redundant `& 0xFF`, `std::io::Error::other`) and added `libudev-dev` to CI.
+- Hardened public entry points: `bq28z_df_read_start` / `bq28z_df_write_start` / `bq28z_rom_dump_start` now reject an uninitialised context through `bq28z_ctx_is_valid()`, and `bq28z_init()` additionally validates `normal_addr7`, `rom_addr7` and a 5-bit-safe `op_status_sec_shift`.
+- `cargo fmt` clean across the workspace and both `Cargo.lock` files committed for reproducible builds; `repository` metadata wired into `bq28z-core`, `bq28z-cli` and the Rust SDK example.
 
 ## [0.1.0] - 2026-11-29
 

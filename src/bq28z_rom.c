@@ -125,7 +125,7 @@ bq28z_status_t bq28z_rom_dump_start(bq28z_ctx_t *ctx, bq28z_rom_region_t region,
     const bq28z_rom_region_desc_t *rdesc;
     uint32_t avail;
     bq28z_status_t st;
-    if (!ctx || !cb) { return BQ28Z_ERR_INVALID_ARG; }
+    if (!bq28z_ctx_is_valid(ctx) || !cb) { return BQ28Z_ERR_INVALID_ARG; }
     if (bq28z_task_is_busy(ctx)) { return BQ28Z_ERR_BUSY; }
     rdesc = bq28z_profile_get_rom_region(ctx->profile, region);
     if (!rdesc || offset >= rdesc->size_bytes) { return BQ28Z_ERR_OUT_OF_RANGE; }

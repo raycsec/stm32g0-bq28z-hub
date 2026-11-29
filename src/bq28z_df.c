@@ -44,7 +44,9 @@ static bq28z_status_t read_mac_block_verify(bq28z_ctx_t *ctx, uint16_t addr,
 #if BQ28Z_ENABLE_DF_READ
 bq28z_status_t bq28z_df_read_start(bq28z_ctx_t *ctx, uint16_t addr,
                                    uint8_t *out, size_t len) {
-    if (!ctx || !out || !df_range_valid(ctx->profile, addr, len)) { return BQ28Z_ERR_INVALID_ARG; }
+    if (!bq28z_ctx_is_valid(ctx) || !out || !df_range_valid(ctx->profile, addr, len)) {
+        return BQ28Z_ERR_INVALID_ARG;
+    }
     if (bq28z_task_is_busy(ctx)) { return BQ28Z_ERR_BUSY; }
     bq28z_mode_enter_internal(ctx, BQ28Z_MODE_DF);
     ctx->bus_busy = true;
@@ -63,7 +65,9 @@ bq28z_status_t bq28z_df_read_start(bq28z_ctx_t *ctx, uint16_t addr,
 bq28z_status_t bq28z_df_write_start(bq28z_ctx_t *ctx, uint16_t addr,
                                     const uint8_t *data, size_t len) {
     uint32_t ilock;
-    if (!ctx || !data || !df_range_valid(ctx->profile, addr, len)) { return BQ28Z_ERR_INVALID_ARG; }
+    if (!bq28z_ctx_is_valid(ctx) || !data || !df_range_valid(ctx->profile, addr, len)) {
+        return BQ28Z_ERR_INVALID_ARG;
+    }
     if (bq28z_task_is_busy(ctx)) { return BQ28Z_ERR_BUSY; }
     ilock = bq28z_interlock_check(ctx, BQ28Z_OP_CLASS_DF_WRITE, true, NULL);
     if (ilock != BQ28Z_ILOCK_NONE) {
