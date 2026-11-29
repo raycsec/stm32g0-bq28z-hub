@@ -28,6 +28,7 @@ void usb_cdc_service_init(usb_cdc_service_t *svc, bq28z_ctx_t *gauge,
     svc->gauge = gauge;
     svc->tx_fn = tx_fn;
     svc->tx_ctx = tx_ctx;
+    bq28z_proto_async_init(&svc->async_dispatch);
     bq28z_proto_parser_init(&svc->parser);
 }
 
@@ -76,25 +77,59 @@ size_t usb_cdc_service_rx_isr(usb_cdc_service_t *svc, const uint8_t *data, size_
     return pushed;
 }
 
+static void submit_tx_frame(usb_cdc_service_t *svc, size_t tx_len) {
+    if (tx_len == 0u) { return; }
+    if (svc->use_tx_cplt_gate) { svc->tx_in_flight = 1u; CDC_MEM_BARRIER(); }
+    if (svc->tx_fn(svc->tx_ctx, svc->tx_buf, tx_len) != tx_len) {
+        svc->tx_in_flight = 0u;
+        svc->tx_pending_len = tx_len;
+    }
+}
+
 void usb_cdc_service_poll(usb_cdc_service_t *svc) {
     if (!svc || !svc->gauge || !svc->tx_fn) { return; }
-    (void)bq28z_task_step(svc->gauge);
 
     /* Do not touch tx_buf while zero-copy USB IN endpoint transfer is still in flight */
     if (svc->use_tx_cplt_gate && svc->tx_in_flight != 0u) {
-        return;
-    }
-
-    /* Retry any pending TX response (e.g. previous USBD_BUSY) before accepting next frame */
-    if (svc->tx_pending_len > 0u) {
-        if (svc->use_tx_cplt_gate) { svc->tx_in_flight = 1u; CDC_MEM_BARRIER(); }
-        if (svc->tx_fn(svc->tx_ctx, svc->tx_buf, svc->tx_pending_len) == svc->tx_pending_len) {
-            svc->tx_pending_len = 0u;
-        } else {
-            svc->tx_in_flight = 0u;
+        if (svc->async_dispatch.active == 0u) {
+            (void)bq28z_task_step(svc->gauge);
         }
         return;
     }
+
+    /* Retry any pending TX response (e.g. previous USBD_BUSY) before advancing */
+    {
+        size_t pending = svc->tx_pending_len;
+        if (pending > 0u) {
+            if (svc->use_tx_cplt_gate) { svc->tx_in_flight = 1u; CDC_MEM_BARRIER(); }
+            if (svc->tx_pending_len == 0u) {
+                /* USB reset ISR cleared pending TX concurrently; release gate cleanly */
+                svc->tx_in_flight = 0u;
+                return;
+            }
+            if (svc->tx_fn(svc->tx_ctx, svc->tx_buf, pending) == pending) {
+                svc->tx_pending_len = 0u;
+            } else {
+                svc->tx_in_flight = 0u;
+            }
+            return;
+        }
+    }
+
+    /* Step any in-flight non-blocking protocol command (1 non-blocking tick per call) */
+    if (svc->async_dispatch.active != 0u) {
+        size_t tx_len = 0u;
+        bq28z_status_t st = bq28z_proto_dispatch_poll(
+            svc->gauge, &svc->async_dispatch,
+            svc->tx_buf, sizeof(svc->tx_buf), &tx_len);
+        if (st == BQ28Z_IN_PROGRESS) {
+            return;
+        }
+        submit_tx_frame(svc, tx_len);
+        return;
+    }
+
+    (void)bq28z_task_step(svc->gauge);
 
     {
         uint16_t head = svc->rx_head;
@@ -107,22 +142,23 @@ void usb_cdc_service_poll(usb_cdc_service_t *svc) {
             tail = (uint16_t)((tail + 1u) & RING_MASK);
             if (bq28z_proto_parser_feed(&svc->parser, byte, &svc->rx_frame)) {
                 uint8_t dispatched_cmd = svc->rx_frame.cmd;
-                size_t tx_len;
+                size_t tx_len = 0u;
+                bq28z_status_t dst;
                 CDC_MEM_BARRIER();
                 svc->rx_tail = tail;
-                tx_len = bq28z_proto_dispatch_session(
-                    svc->gauge, svc->session, &svc->rx_frame,
-                    svc->tx_buf, sizeof(svc->tx_buf));
+                dst = bq28z_proto_dispatch_start(
+                    svc->gauge, svc->session, &svc->async_dispatch, &svc->rx_frame,
+                    svc->tx_buf, sizeof(svc->tx_buf), &tx_len);
                 if (dispatched_cmd == (uint8_t)BQ28Z_CMD_UNLOCK) {
                     cdc_secure_zero(svc->rx_frame.payload, sizeof(svc->rx_frame.payload));
                     cdc_secure_zero(svc->parser.raw, sizeof(svc->parser.raw));
                 }
+                if (dst == BQ28Z_IN_PROGRESS) {
+                    /* Yield back to bare-metal superloop immediately */
+                    return;
+                }
                 if (tx_len > 0u) {
-                    if (svc->use_tx_cplt_gate) { svc->tx_in_flight = 1u; CDC_MEM_BARRIER(); }
-                    if (svc->tx_fn(svc->tx_ctx, svc->tx_buf, tx_len) != tx_len) {
-                        svc->tx_in_flight = 0u;
-                        svc->tx_pending_len = tx_len;
-                    }
+                    submit_tx_frame(svc, tx_len);
                     /* Submit at most one response frame per poll to avoid overwriting tx_buf */
                     return;
                 }

@@ -43,6 +43,61 @@ bq28z_status_t bq28z_rom_probe(bq28z_ctx_t *ctx, bool *in_rom_out) {
     return rom_probe_internal(ctx, in_rom_out);
 }
 
+static bq28z_status_t rom_enter_async_begin(bq28z_ctx_t *ctx,
+                                            uint8_t *step_out,
+                                            uint32_t *deadline_out) {
+    bool in_rom = false;
+    uint32_t ilock;
+    uint32_t now = ctx->hal.get_tick_ms(ctx->hal.user_ctx);
+    bq28z_status_t st;
+
+    (void)rom_probe_internal(ctx, &in_rom);
+    if (in_rom) {
+        ilock = bq28z_interlock_check(ctx, BQ28Z_OP_CLASS_ROM_WRITE, false, NULL);
+        if (ilock != BQ28Z_ILOCK_NONE) { return bq28z_ilock_to_status(ilock); }
+        if (ctx->rom_state == (uint8_t)BQ28Z_ROM_STATE_IDLE) {
+            ctx->rom_state = (uint8_t)BQ28Z_ROM_STATE_IN_ROM;
+        }
+        *step_out = 0u;
+        *deadline_out = now;
+        return BQ28Z_OK;
+    }
+    if (ctx->hal.pres_set) { ctx->hal.pres_set(ctx->hal.user_ctx, false); }
+    ilock = bq28z_interlock_check(ctx, BQ28Z_OP_CLASS_ROM_WRITE, true, NULL);
+    if (ilock != BQ28Z_ILOCK_NONE) { return bq28z_ilock_to_status(ilock); }
+    if ((st = bq28z_mac_cmd(ctx, ctx->profile->enter_rom_cmd)) != BQ28Z_OK) { return st; }
+    *step_out = 0x80u;
+    *deadline_out = ctx->hal.get_tick_ms(ctx->hal.user_ctx) + ctx->profile->rom_enter_delay_ms;
+    return BQ28Z_OK;
+}
+
+static bq28z_status_t rom_enter_async_step(bq28z_ctx_t *ctx, uint32_t now) {
+    bool in_rom = false;
+    if (ctx->async_step == 0x80u) {
+        uint32_t ilock;
+        (void)rom_probe_internal(ctx, &in_rom);
+        if (in_rom) {
+            ctx->rom_state = (uint8_t)BQ28Z_ROM_STATE_IN_ROM;
+            ctx->async_step = 0u;
+            return BQ28Z_IN_PROGRESS;
+        }
+        ilock = bq28z_interlock_check(ctx, BQ28Z_OP_CLASS_ROM_WRITE, false, NULL);
+        if (ilock != BQ28Z_ILOCK_NONE) { return bq28z_ilock_to_status(ilock); }
+        if (ctx->profile->enter_rom_legacy_cmd != 0u &&
+            bq28z_mac_cmd_internal(ctx, ctx->profile->enter_rom_legacy_cmd) == BQ28Z_OK) {
+            ctx->deadline_ms = now + ctx->profile->rom_enter_delay_ms;
+            ctx->async_step = 0x81u;
+            return BQ28Z_IN_PROGRESS;
+        }
+        return BQ28Z_ERR_STATE;
+    }
+    (void)rom_probe_internal(ctx, &in_rom);
+    if (!in_rom) { return BQ28Z_ERR_STATE; }
+    ctx->rom_state = (uint8_t)BQ28Z_ROM_STATE_IN_ROM;
+    ctx->async_step = 0u;
+    return BQ28Z_IN_PROGRESS;
+}
+
 bq28z_status_t bq28z_rom_enter(bq28z_ctx_t *ctx) {
     bool in_rom = false;
     uint32_t ilock;
@@ -130,14 +185,16 @@ bq28z_status_t bq28z_rom_dump_start(bq28z_ctx_t *ctx, bq28z_rom_region_t region,
     rdesc = bq28z_profile_get_rom_region(ctx->profile, region);
     if (!rdesc || offset >= rdesc->size_bytes) { return BQ28Z_ERR_OUT_OF_RANGE; }
     avail = rdesc->size_bytes - offset;
+    uint8_t start_step = 0u;
+    uint32_t start_deadline = 0u;
     if (len == 0u || len > avail) { len = avail; }
-    if ((st = bq28z_rom_enter(ctx)) != BQ28Z_OK) { return st; }
+    if ((st = rom_enter_async_begin(ctx, &start_step, &start_deadline)) != BQ28Z_OK) { return st; }
 
     bq28z_mode_enter_internal(ctx, BQ28Z_MODE_ROM);
     ctx->bus_busy = true;
     ctx->async_op = (uint8_t)BQ28Z_ASYNC_ROM_DUMP;
-    ctx->async_step = 0u;
-    ctx->deadline_ms = ctx->hal.get_tick_ms(ctx->hal.user_ctx);
+    ctx->async_step = start_step;
+    ctx->deadline_ms = start_deadline;
     ctx->mode.rom.region = (uint8_t)region;
     ctx->mode.rom.addr = offset;
     ctx->mode.rom.len = len;
@@ -169,7 +226,9 @@ bq28z_status_t bq28z_rom_flash_begin_start(bq28z_ctx_t *ctx, bool erase_df, bool
         uint32_t ilock = bq28z_interlock_check(ctx, BQ28Z_OP_CLASS_ROM_WRITE, false, NULL);
         if (ilock != BQ28Z_ILOCK_NONE) { return bq28z_ilock_to_status(ilock); }
     }
-    if ((st = bq28z_rom_enter(ctx)) != BQ28Z_OK) { return st; }
+    uint8_t start_step = 0u;
+    uint32_t start_deadline = 0u;
+    if ((st = rom_enter_async_begin(ctx, &start_step, &start_deadline)) != BQ28Z_OK) { return st; }
 
     ctx->rom_regions_erased_mask = (uint8_t)(
         (erase_df ? (1u << (uint8_t)BQ28Z_ROM_REGION_DF) : 0u) |
@@ -184,8 +243,8 @@ bq28z_status_t bq28z_rom_flash_begin_start(bq28z_ctx_t *ctx, bool erase_df, bool
     bq28z_mode_enter_internal(ctx, BQ28Z_MODE_ROM);
     ctx->bus_busy = true;
     ctx->async_op = (uint8_t)BQ28Z_ASYNC_ROM_FLASH_BEGIN;
-    ctx->async_step = 0u;
-    ctx->deadline_ms = ctx->hal.get_tick_ms(ctx->hal.user_ctx);
+    ctx->async_step = start_step;
+    ctx->deadline_ms = start_deadline;
     ctx->mode.rom.flags = (uint8_t)((erase_df ? 1u : 0u) | (erase_if ? 2u : 0u));
     return BQ28Z_IN_PROGRESS;
 }
@@ -248,6 +307,9 @@ bq28z_status_t bq28z_rom_flash_end_start(bq28z_ctx_t *ctx, bool exit_to_fw) {
 bq28z_status_t bq28z_rom_step_internal(bq28z_ctx_t *ctx, uint32_t now) {
     bq28z_status_t st = BQ28Z_ERR_STATE;
     if (!bq28z_time_reached(now, ctx->deadline_ms)) { return BQ28Z_IN_PROGRESS; }
+    if (ctx->async_step == 0x80u || ctx->async_step == 0x81u) {
+        return rom_enter_async_step(ctx, now);
+    }
 
 #if BQ28Z_ENABLE_ROM_DUMP
     if (ctx->async_op == (uint8_t)BQ28Z_ASYNC_ROM_DUMP) {

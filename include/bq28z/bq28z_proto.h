@@ -73,6 +73,35 @@ size_t bq28z_proto_encode(uint8_t cmd, uint8_t seq,
 size_t bq28z_proto_dispatch_session(bq28z_ctx_t *ctx, bq28z_proto_session_t *sess,
                                     const bq28z_proto_frame_t *req,
                                     uint8_t *resp_buf, size_t resp_cap);
+/* Non-blocking async protocol dispatch state (caller-owned, zero mutable globals) */
+typedef struct {
+    size_t           data_len;
+    uint32_t         dump_start_addr;
+    uint16_t         max_pay;
+    uint16_t         expected_len;
+    int16_t          saved_status;
+    uint8_t          req_cmd;
+    uint8_t          req_seq;
+    uint8_t          active;
+    uint8_t          phase;
+    uint8_t          dump_region;
+    union {
+        bq28z_std_info_t std_info;
+        uint8_t          data[BQ28Z_PROTO_MAX_PAYLOAD];
+    } u;
+} bq28z_proto_async_t;
+
+void bq28z_proto_async_init(bq28z_proto_async_t *async);
+bq28z_status_t bq28z_proto_dispatch_start(bq28z_ctx_t *ctx,
+                                          bq28z_proto_session_t *sess,
+                                          bq28z_proto_async_t *async,
+                                          const bq28z_proto_frame_t *req,
+                                          uint8_t *resp_buf, size_t resp_cap,
+                                          size_t *resp_len_out);
+bq28z_status_t bq28z_proto_dispatch_poll(bq28z_ctx_t *ctx,
+                                         bq28z_proto_async_t *async,
+                                         uint8_t *resp_buf, size_t resp_cap,
+                                         size_t *resp_len_out);
 size_t bq28z_proto_dispatch(bq28z_ctx_t *ctx, const bq28z_proto_frame_t *req,
                             uint8_t *resp_buf, size_t resp_cap);
 

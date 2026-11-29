@@ -116,7 +116,7 @@ bq28z-core = { path = "../stm32g0-bq28z-hub/client/crates/bq28z-core" }
 - `examples/c_minimal_readonly/main.c`：关闭全部可选模块的 `SEALED` 遥测示例。
 - `examples/c_unlock_df_edit/main.c`：非阻塞两阶段解锁、Data Flash 读写校验与 `Seal`。
 - `examples/c_stm32g0b1_usb_hub/main.c`：STM32G0B1 USB CDC 枢纽，绑定 `libbq28z` + `libbq28z_proto` + 握手 Arena + `power_is_safe()`。
-- `examples/c_stm32g0b1_firmware/main.c`：STM32G0B1 完整固件参考入口（配合 `-DBQ28Z_BUILD_STM32G0_APP=ON` 构建）。
+- `examples/c_stm32g0b1_firmware/`（`main.c`、`usbd_cdc_if_hooks.c/.h`、`README.md` — 真实 STM32CubeMX + ST USB Device CDC 中间件工程模板，支持非阻塞异步派发、`DMA1_Channel6/7`、HSI16 I2C2 时钟源与 USB-PD 协作式 `wait_yield`）：STM32G0B1 完整固件参考入口（配合 `-DBQ28Z_BUILD_STM32G0_APP=ON` 构建）。
 - `examples/rust_sdk_usage/src/main.rs`：调用 `bq28z-core` 执行握手、遥测、解锁、`dump_srec` 与 `flash_srec`。
 
 ### 非阻塞 `bq28z_poll()` 调用方式
@@ -154,8 +154,8 @@ bq28z-cli srec-to-fs --profile bq28z610_v0_17 -i firmware.srec -o firmware.bq.fs
 
 | 信号 | STM32G0B1 引脚 | 硬件要求 |
 |---|---|---|
-| `SCL` | `PB10`（`I2C2`）/ `PB6`（`I2C1`） | 4.7 kOhm 上拉至 3.3 V；100 kHz（48 MHz 下 `I2C_TIMINGR = 0xB0420F13`） |
-| `SDA` | `PB11`（`I2C2`）/ `PB7`（`I2C1`） | 4.7 kOhm 上拉至 3.3 V；`I2C_NOSTRETCH_DISABLE`，硬件 `TIMEOUTR <= 174.8 ms`（默认 170 ms）+ 软件 `>= 500 ms` 看门狗 |
+| `SCL` | `PB10`（`I2C2`）/ `PB6`（`I2C1`） | 4.7 kOhm 上拉至 3.3 V；100 kHz（16 MHz HSI16 下 `I2C_TIMINGR = 0x30420F13`） |
+| `SDA` | `PB11`（`I2C2`）/ `PB7`（`I2C1`） | 4.7 kOhm 上拉至 3.3 V；`I2C_NOSTRETCH_DISABLE`，硬件 `TIMEOUTR <= 524.3 ms`（默认 170 ms）+ 软件 `>= 500 ms` 看门狗 |
 | `GND` | `VSS` | 与电池 `P-` / `PACK-` 共地 |
 | `PRES` | `PB0`（开漏输出） | 串 1 kOhm 电阻接电池包唤醒脚（`bq28z610` 芯片本身无 PRES 脚）；刷写期间释放高阻 |
 | `PWR_GOOD` | `PB1`（输入） | 电源监控高电平有效输入，门控 DF/ROM 写入 |
@@ -163,7 +163,7 @@ bq28z-cli srec-to-fs --profile bq28z610_v0_17 -i firmware.srec -o firmware.bq.fs
 
 注意事项：
 1. 严禁将烧录器或 MCU 的 `3.3 V`/`5 V` 电源脚接入电池 `P+`/`PACK+`。仅连接 `GND`、`SDA`、`SCL` 及可选 `PRES`（串 1 kOhm）。
-2. 硬件 I2C 保持 `I2C_NOSTRETCH_DISABLE`，硬件 `TIMEOUTR <= 174.8 ms`（默认 170 ms）+ 软件 `>= 500 ms` 看门狗兜底。SDA 拉死时调用 `bq28z_bus_recover()` 输出 9 个开漏 SCL 脉冲及 STOP。
+2. 硬件 I2C 保持 `I2C_NOSTRETCH_DISABLE`，硬件 `TIMEOUTR <= 524.3 ms`（默认 170 ms）+ 软件 `>= 500 ms` 看门狗兜底。SDA 拉死时调用 `bq28z_bus_recover()` 输出 9 个开漏 SCL 脉冲及 STOP。
 3. `bq28z_rom_flash_write()` 将 IFIB `0x0000..0x0001` 暂存为 `0xFF 0xFF`，仅在 `bq28z_rom_flash_end()` 写入 `0x5AAF`。若此前掉电，芯片停留在 ROM 地址 `0x0B`，可通过 `bq28z_rom_recover()` 或重刷恢复。
 4. Unseal 与 Full Access 密钥仅在运行时传入，不要将原厂密钥或厂商专有文件提交到仓库。
 

@@ -22,11 +22,18 @@ static void hw_secure_zero(void *ptr, size_t len) {
 
 static uint32_t calc_hw_timeouta(uint32_t i2c_clk_hz, uint32_t timeout_ms) {
     /* RM0444 Sec 32.9.6: t_TIMEOUT = (TIMEOUTA + 1) * 2048 * t_I2CCLK
-     * Max TIMEOUTA = 0x0FFF (~174.76 ms @ 48 MHz); longer timeouts use HAL_GetTick(). */
+     * Max TIMEOUTA = 0x0FFF (~524.28 ms @ 16 MHz HSI16); longer timeouts use HAL_GetTick(). */
     uint64_t ticks = ((uint64_t)i2c_clk_hz * (uint64_t)timeout_ms) / 2048000ULL;
     if (ticks == 0u) { return 0u; }
     if (ticks > 0x1000u) { return 0x0FFFu; }
     return (uint32_t)(ticks - 1u);
+}
+
+void bq28z_hw_i2c_set_yield(bq28z_hw_i2c_stm32g0_t *bus,
+                            bq28z_hw_i2c_yield_fn_t fn, void *ctx) {
+    if (!bus) { return; }
+    bus->wait_yield = fn;
+    bus->wait_yield_ctx = ctx;
 }
 
 static bq28z_status_t wait_dma_done(bq28z_hw_i2c_stm32g0_t *bus) {
@@ -34,13 +41,18 @@ static bq28z_status_t wait_dma_done(bq28z_hw_i2c_stm32g0_t *bus) {
     do {
         st = bq28z_hw_i2c_poll(bus);
         if (st == BQ28Z_IN_PROGRESS) {
-            /* ARMv6-M race-free WFI: PRIMASK=1 still wakes on enabled NVIC IRQ */
-            __disable_irq();
-            if (bus->dma_state == 1u) {
-                __DSB();
-                __WFI();
+            if (bus->wait_yield) {
+                /* Co-operative superloop mode: keep USB-PD/UCPD responsive without WFI stall */
+                bus->wait_yield(bus->wait_yield_ctx);
+            } else {
+                /* Low-power standalone mode: ARMv6-M race-free WFI */
+                __disable_irq();
+                if (bus->dma_state == 1u) {
+                    __DSB();
+                    __WFI();
+                }
+                __enable_irq();
             }
-            __enable_irq();
         }
     } while (st == BQ28Z_IN_PROGRESS);
     return st;
@@ -136,7 +148,7 @@ bq28z_status_t bq28z_hw_i2c_init(bq28z_hw_i2c_stm32g0_t *bus) {
 #endif
     hi2c = (I2C_HandleTypeDef *)bus->hi2c;
     if (hi2c->Init.Timing == 0u) {
-        hi2c->Init.Timing      = STM32G0_I2C_TIMING_48MHZ_100KHZ;
+        hi2c->Init.Timing      = STM32G0_I2C_TIMING_100KHZ;
     }
     hi2c->Init.OwnAddress1     = 0u;
     hi2c->Init.AddressingMode  = I2C_ADDRESSINGMODE_7BIT;
@@ -147,7 +159,7 @@ bq28z_status_t bq28z_hw_i2c_init(bq28z_hw_i2c_stm32g0_t *bus) {
     if (HAL_I2CEx_ConfigAnalogFilter(hi2c, I2C_ANALOGFILTER_ENABLE) != HAL_OK) {
         return BQ28Z_ERR_I2C_BUS;
     }
-    /* RM0444: clear TIMOUTEN before writing TIMEOUTA (hardware <=174.8 ms + 500 ms SW watchdog) */
+    /* RM0444: clear TIMOUTEN before writing TIMEOUTA (hardware <=524.3 ms + 500 ms SW watchdog) */
     timeouta = calc_hw_timeouta(STM32G0_I2C_CLK_HZ, STM32G0_I2C_HW_TIMEOUT_MS);
     hi2c->Instance->TIMEOUTR = 0u;
     hi2c->Instance->TIMEOUTR = (timeouta << I2C_TIMEOUTR_TIMEOUTA_Pos) & I2C_TIMEOUTR_TIMEOUTA;
@@ -311,6 +323,12 @@ bq28z_status_t bq28z_hw_i2c_recover(void *user_ctx) {
     }
 }
 #else
+void bq28z_hw_i2c_set_yield(bq28z_hw_i2c_stm32g0_t *bus,
+                            bq28z_hw_i2c_yield_fn_t fn, void *ctx) {
+    if (!bus) { return; }
+    bus->wait_yield = fn;
+    bus->wait_yield_ctx = ctx;
+}
 void bq28z_hw_i2c_on_dma_complete(bq28z_hw_i2c_stm32g0_t *bus) { (void)bus; }
 void bq28z_hw_i2c_on_dma_error(bq28z_hw_i2c_stm32g0_t *bus, bq28z_status_t err) { (void)bus; (void)err; }
 bq28z_status_t bq28z_hw_i2c_poll(void *u) { (void)u; return BQ28Z_OK; }

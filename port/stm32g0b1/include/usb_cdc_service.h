@@ -13,11 +13,12 @@ typedef size_t (*usb_cdc_tx_fn_t)(void *io_ctx, const uint8_t *data, size_t len)
 typedef struct {
     bq28z_ctx_t           *gauge;
     bq28z_proto_session_t *session;
+    bq28z_proto_async_t    async_dispatch;
     bq28z_proto_parser_t   parser;
     bq28z_proto_frame_t    rx_frame;
     uint8_t                rx_ring[USB_CDC_RX_RING_SIZE];
     uint8_t                tx_buf[BQ28Z_PROTO_MAX_FRAME];
-    size_t                 tx_pending_len;
+    volatile size_t        tx_pending_len;
     volatile uint16_t      rx_head;
     volatile uint16_t      rx_tail;
     volatile uint8_t       tx_in_flight;
@@ -37,6 +38,7 @@ void usb_cdc_service_poll(usb_cdc_service_t *svc);
 bq28z_status_t usb_cdc_clock_init_hsi48_crs(void);
 void app_usb_cdc_rx_callback(const uint8_t *buf, uint32_t len);
 void app_usb_cdc_tx_cplt_callback(void);
+void app_usb_cdc_reset_callback(void);
 
 #ifdef __cplusplus
 }

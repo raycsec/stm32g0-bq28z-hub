@@ -19,6 +19,12 @@ void HAL_I2C_MspInit(I2C_HandleTypeDef *hi2c) {
     if (!hi2c || hi2c->Instance != STM32G0_I2C_INSTANCE) {
         return;
     }
+    {
+        RCC_PeriphCLKInitTypeDef pclk = {0};
+        pclk.PeriphClockSelection = STM32G0_I2C_PERIPH_CLK_SEL;
+        pclk.STM32G0_I2C_CLK_SOURCE_FIELD = STM32G0_I2C_CLK_SOURCE;
+        (void)HAL_RCCEx_PeriphCLKConfig(&pclk);
+    }
     STM32G0_I2C_GPIO_CLK_ENABLE();
     STM32G0_I2C_CLK_ENABLE();
     STM32G0_I2C_DMA_CLK_ENABLE();

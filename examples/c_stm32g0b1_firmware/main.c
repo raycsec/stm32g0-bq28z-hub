@@ -8,6 +8,7 @@
 #endif
 #if BQ28Z_ENABLE_USB_PROTO
 #include "usb_cdc_service.h"
+#include "usbd_cdc_if_hooks.h"
 #endif
 
 #if !BQ28Z_ENABLE_I2C_HW && !BQ28Z_ENABLE_I2C_SW
@@ -25,6 +26,18 @@ static bq28z_ctx_t g_gauge;
 static bq28z_proto_session_t g_cdc_session;
 static uint8_t g_cdc_arena[BQ28Z_PROTO_MAX_PAYLOAD];
 static usb_cdc_service_t g_cdc_svc;
+#endif
+
+/*
+ * Override this weak hook in your firmware to service co-located latency-critical
+ * bare-metal tasks (such as USB-PD 3.x UCPD GoodCRC / PS_RDY state machines).
+ * It is called both in the main superloop AND during short I2C DMA waits.
+ */
+void app_pd_service_poll(void);
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak)) void app_pd_service_poll(void) {}
+#else
+void app_pd_service_poll(void) {}
 #endif
 
 static void firmware_fatal_halt(void) {
@@ -60,6 +73,10 @@ static void sw_delay_us(void *c, uint32_t us) {
 #elif BQ28Z_ENABLE_I2C_HW
 static I2C_HandleTypeDef g_hi2c;
 static bq28z_hw_i2c_stm32g0_t g_hw_i2c;
+static void hw_i2c_coop_yield(void *ctx) {
+    (void)ctx;
+    app_pd_service_poll();
+}
 void HAL_I2C_MasterTxCpltCallback(I2C_HandleTypeDef *hi2c) { if (hi2c == &g_hi2c) { bq28z_hw_i2c_on_dma_complete(&g_hw_i2c); } }
 void HAL_I2C_MasterRxCpltCallback(I2C_HandleTypeDef *hi2c) { if (hi2c == &g_hi2c) { bq28z_hw_i2c_on_dma_complete(&g_hw_i2c); } }
 void HAL_I2C_MemRxCpltCallback(I2C_HandleTypeDef *hi2c) { if (hi2c == &g_hi2c) { bq28z_hw_i2c_on_dma_complete(&g_hw_i2c); } }
@@ -79,7 +96,7 @@ static void board_system_clock_48mhz(void) {
     RCC_OscInitTypeDef osc = {0};
     RCC_ClkInitTypeDef clk = {0};
 
-    /* Configure 48 MHz SYSCLK/PCLK1 from HSI16 PLL to match STM32G0_I2C_CLK_HZ */
+    /* Configure 48 MHz SYSCLK/PCLK1 from HSI16 PLL (I2C2 uses HSI16 16 MHz kernel clock) */
     osc.OscillatorType = RCC_OSCILLATORTYPE_HSI;
     osc.HSIState = RCC_HSI_ON;
     osc.HSIDiv = RCC_HSI_DIV1;
@@ -132,7 +149,10 @@ static void board_gpio_init(void) {
 }
 
 static uint32_t board_get_tick_ms(void *ctx) { (void)ctx; return HAL_GetTick(); }
-static void board_yield(void *ctx) { (void)ctx; __WFI(); }
+static void board_yield(void *ctx) {
+    (void)ctx;
+    app_pd_service_poll();
+}
 static void board_pres_set(void *ctx, bool assert_low) {
     (void)ctx;
     HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, assert_low ? GPIO_PIN_RESET : GPIO_PIN_SET);
@@ -150,13 +170,17 @@ static bool board_power_is_safe(void *ctx) {
 extern void MX_USB_Device_Init(void);
 static size_t cdc_tx_nonblocking(void *io_ctx, const uint8_t *data, size_t len) {
     (void)io_ctx;
-    return (CDC_Transmit_FS((uint8_t *)data, (uint16_t)len) == USBD_OK) ? len : 0u;
+    if (!data || len == 0u) { return 0u; }
+    return (CDC_Transmit_FS((uint8_t *)(uintptr_t)data, (uint16_t)len) == USBD_OK) ? len : 0u;
 }
 void app_usb_cdc_rx_callback(const uint8_t *buf, uint32_t len) {
     (void)usb_cdc_service_rx_isr(&g_cdc_svc, buf, (size_t)len);
 }
 void app_usb_cdc_tx_cplt_callback(void) {
     usb_cdc_service_tx_cplt_isr(&g_cdc_svc);
+}
+void app_usb_cdc_reset_callback(void) {
+    usb_cdc_service_reset_tx(&g_cdc_svc);
 }
 #endif
 
@@ -196,6 +220,7 @@ int main(void) {
     if (bq28z_hw_i2c_init(&g_hw_i2c) != BQ28Z_OK) {
         firmware_fatal_halt();
     }
+    bq28z_hw_i2c_set_yield(&g_hw_i2c, hw_i2c_coop_yield, NULL);
     hal.i2c_write = bq28z_hw_i2c_write;
     hal.i2c_read = bq28z_hw_i2c_read;
     hal.i2c_write_read = bq28z_hw_i2c_write_read;
@@ -223,10 +248,11 @@ int main(void) {
 #endif
 
     for (;;) {
+        app_pd_service_poll();
+        (void)bq28z_poll(&g_gauge, HAL_GetTick());
 #if BQ28Z_ENABLE_USB_PROTO
         usb_cdc_service_poll(&g_cdc_svc);
 #endif
-        (void)bq28z_poll(&g_gauge, HAL_GetTick());
     }
 }
 #else

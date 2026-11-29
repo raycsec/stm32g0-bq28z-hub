@@ -10,8 +10,12 @@ extern "C" {
 
 #define BQ28Z_HW_I2C_TX_BUF_SIZE 40u
 
+typedef void (*bq28z_hw_i2c_yield_fn_t)(void *ctx);
+
 typedef struct {
-    void               *hi2c;       /* I2C_HandleTypeDef* (I2C1/I2C2/I2C3) */
+    void                   *hi2c;           /* I2C_HandleTypeDef* (I2C1/I2C2/I2C3) */
+    bq28z_hw_i2c_yield_fn_t wait_yield;     /* Optional co-operative superloop hook (e.g. USB-PD poll) */
+    void                   *wait_yield_ctx;
     void               *scl_port;   /* GPIO_TypeDef* for 9-clock bus recovery */
     void               *sda_port;   /* GPIO_TypeDef* for 9-clock bus recovery */
     uint8_t * volatile  seq_rx_buf; /* 2nd-phase DMA RX buffer for tx_len > 1 write_read */
@@ -28,6 +32,8 @@ typedef struct {
 } bq28z_hw_i2c_stm32g0_t;
 
 bq28z_status_t bq28z_hw_i2c_init(bq28z_hw_i2c_stm32g0_t *bus);
+void bq28z_hw_i2c_set_yield(bq28z_hw_i2c_stm32g0_t *bus,
+                            bq28z_hw_i2c_yield_fn_t fn, void *ctx);
 bq28z_status_t bq28z_hw_i2c_write(void *user_ctx, uint8_t addr7,
                                   const uint8_t *tx, size_t tx_len);
 bq28z_status_t bq28z_hw_i2c_read(void *user_ctx, uint8_t addr7,

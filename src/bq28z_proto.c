@@ -585,6 +585,430 @@ size_t bq28z_proto_dispatch_session(bq28z_ctx_t *ctx, bq28z_proto_session_t *ses
     return bq28z_proto_encode(resp_cmd, req->seq, pay, pay_len, resp_buf, resp_cap);
 }
 
+void bq28z_proto_async_init(bq28z_proto_async_t *async) {
+    if (!async) { return; }
+    bq28z_secure_zero(async, sizeof(*async));
+}
+
+#if BQ28Z_ENABLE_ROM_DUMP
+static bq28z_status_t async_dump_cb(bq28z_rom_region_t reg, uint32_t addr,
+                                    const uint8_t *data, size_t len, void *user) {
+    bq28z_proto_async_t *a = (bq28z_proto_async_t *)user;
+    size_t cap = (a->max_pay > 7u) ? (size_t)(a->max_pay - 7u) : 0u;
+    (void)reg;
+    (void)addr;
+    if (cap > 256u) { cap = 256u; }
+    if (cap > sizeof(a->u.data)) { cap = sizeof(a->u.data); }
+    if (len > cap || a->data_len > cap - len) { return BQ28Z_ERR_OUT_OF_RANGE; }
+    memcpy(&a->u.data[a->data_len], data, len);
+    a->data_len += len;
+    return BQ28Z_OK;
+}
+#endif
+
+static size_t encode_status_only(uint8_t req_cmd, uint8_t req_seq, bq28z_status_t st,
+                                 uint8_t *resp_buf, size_t resp_cap) {
+    uint8_t pay[2];
+    wr_i16_le(&pay[0], (int16_t)st);
+    return bq28z_proto_encode((uint8_t)(req_cmd | BQ28Z_PROTO_RESP_MASK),
+                              req_seq, pay, 2u, resp_buf, resp_cap);
+}
+
+#if BQ28Z_ENABLE_INFO
+static void pack_std_info_payload(uint8_t *p, const bq28z_std_info_t *info) {
+    wr_i16_le(&p[0],  info->at_rate_ma);
+    wr_u16_le(&p[2],  info->at_rate_tte_min);
+    wr_u16_le(&p[4],  info->temp_01k);
+    wr_u16_le(&p[6],  info->voltage_mv);
+    wr_u16_le(&p[8],  info->battery_status);
+    wr_i16_le(&p[10], info->current_ma);
+    wr_u16_le(&p[12], info->remaining_cap_mah);
+    wr_u16_le(&p[14], info->full_charge_cap_mah);
+    wr_u16_le(&p[16], info->charging_current_ma);
+    wr_u16_le(&p[18], info->charging_voltage_mv);
+    wr_u16_le(&p[20], info->avg_tte_min);
+    wr_u16_le(&p[22], info->avg_ttf_min);
+    wr_i16_le(&p[24], info->standby_current_ma);
+    wr_u16_le(&p[26], info->standby_tte_min);
+    wr_i16_le(&p[28], info->max_load_current_ma);
+    wr_u16_le(&p[30], info->max_load_tte_min);
+    wr_i16_le(&p[32], info->avg_power_10mw);
+    wr_u16_le(&p[34], info->btp_discharge_set_mah);
+    wr_u16_le(&p[36], info->btp_charge_set_mah);
+    wr_u16_le(&p[38], info->cycle_count);
+    wr_u16_le(&p[40], info->rsoc_pct);
+    wr_u16_le(&p[42], info->soh_pct);
+    wr_u16_le(&p[44], info->design_cap_mah);
+}
+#endif
+
+bq28z_status_t bq28z_proto_dispatch_start(bq28z_ctx_t *ctx,
+                                          bq28z_proto_session_t *sess,
+                                          bq28z_proto_async_t *async,
+                                          const bq28z_proto_frame_t *req,
+                                          uint8_t *resp_buf, size_t resp_cap,
+                                          size_t *resp_len_out) {
+    size_t cap_pay;
+    uint16_t max_pay = (uint16_t)BQ28Z_PROTO_MAX_PAYLOAD;
+    bq28z_status_t st = BQ28Z_ERR_UNSUPPORTED;
+
+    if (!bq28z_ctx_is_valid(ctx) || !async || !req || !resp_buf || !resp_len_out ||
+        resp_cap < (BQ28Z_PROTO_HDR_LEN + 2u + BQ28Z_PROTO_CRC_LEN)) {
+        if (resp_len_out) { *resp_len_out = 0u; }
+        return BQ28Z_ERR_INVALID_ARG;
+    }
+    *resp_len_out = 0u;
+    if (async->active != 0u) {
+        return BQ28Z_ERR_BUSY;
+    }
+    cap_pay = resp_cap - BQ28Z_PROTO_HDR_LEN - BQ28Z_PROTO_CRC_LEN;
+    if (cap_pay < (size_t)max_pay) { max_pay = (uint16_t)cap_pay; }
+    if (req->len > BQ28Z_PROTO_MAX_PAYLOAD) {
+        *resp_len_out = encode_status_only(req->cmd, req->seq, BQ28Z_ERR_OUT_OF_RANGE,
+                                           resp_buf, resp_cap);
+        return BQ28Z_OK;
+    }
+
+    if (sess &&
+        req->cmd != (uint8_t)BQ28Z_CMD_PING &&
+        req->cmd != (uint8_t)BQ28Z_CMD_HANDSHAKE &&
+        req->cmd != (uint8_t)BQ28Z_CMD_DISCONNECT) {
+        uint32_t need_cap;
+        if (!sess->active) {
+            *resp_len_out = encode_status_only(req->cmd, req->seq, BQ28Z_ERR_NO_SESSION,
+                                               resp_buf, resp_cap);
+            return BQ28Z_OK;
+        }
+        need_cap = required_cap_for_cmd(req->cmd);
+        if (need_cap != 0u && (sess->negotiated_caps & need_cap) == 0u) {
+            *resp_len_out = encode_status_only(req->cmd, req->seq, BQ28Z_ERR_UNSUPPORTED,
+                                               resp_buf, resp_cap);
+            return BQ28Z_OK;
+        }
+        if (sess->negotiated_max_payload > 0u && sess->negotiated_max_payload < max_pay) {
+            max_pay = sess->negotiated_max_payload;
+        }
+        if (req->len > max_pay) {
+            *resp_len_out = encode_status_only(req->cmd, req->seq, BQ28Z_ERR_OUT_OF_RANGE,
+                                               resp_buf, resp_cap);
+            return BQ28Z_OK;
+        }
+    }
+
+    memset(async, 0, sizeof(*async));
+    async->req_cmd = req->cmd;
+    async->req_seq = req->seq;
+    async->max_pay = max_pay;
+
+    switch ((bq28z_proto_cmd_t)req->cmd) {
+#if BQ28Z_ENABLE_INFO
+        case BQ28Z_CMD_GET_INFO:
+            if (max_pay < 48u) {
+                st = BQ28Z_ERR_OUT_OF_RANGE;
+            } else {
+                st = bq28z_info_read_std_start(ctx, &async->u.std_info);
+            }
+            break;
+#endif
+#if BQ28Z_ENABLE_SECURITY
+        case BQ28Z_CMD_UNLOCK:
+            if (req->len < 9u || req->payload[8] < 1u || req->payload[8] > 3u) {
+                st = BQ28Z_ERR_INVALID_ARG;
+            } else {
+                uint32_t uk = rd_u32_le(&req->payload[0]);
+                uint32_t fk = rd_u32_le(&req->payload[4]);
+                uint8_t mode = req->payload[8];
+                st = bq28z_sec_unlock_start(ctx, uk, fk, mode);
+                bq28z_secure_zero(&uk, sizeof(uk));
+                bq28z_secure_zero(&fk, sizeof(fk));
+            }
+            break;
+        case BQ28Z_CMD_SEAL:
+            st = bq28z_sec_seal_start(ctx);
+            break;
+#endif
+#if BQ28Z_ENABLE_DF_READ
+        case BQ28Z_CMD_READ_DF:
+            if (req->len < 4u) {
+                st = BQ28Z_ERR_INVALID_ARG;
+            } else {
+                uint16_t addr = rd_u16_le(&req->payload[0]);
+                uint16_t len = rd_u16_le(&req->payload[2]);
+                uint16_t lim = (max_pay > 2u) ? (uint16_t)(max_pay - 2u) : 0u;
+                if (len == 0u || len > lim || len > sizeof(async->u.data)) {
+                    st = BQ28Z_ERR_OUT_OF_RANGE;
+                } else {
+                    async->expected_len = len;
+                    st = bq28z_df_read_start(ctx, addr, async->u.data, len);
+                }
+            }
+            break;
+#endif
+#if BQ28Z_ENABLE_DF_WRITE
+        case BQ28Z_CMD_WRITE_DF:
+            if (req->len < 3u) {
+                st = BQ28Z_ERR_INVALID_ARG;
+            } else {
+                uint16_t addr = rd_u16_le(&req->payload[0]);
+                size_t dlen = (size_t)(req->len - 2u);
+                if (dlen > sizeof(async->u.data)) {
+                    st = BQ28Z_ERR_OUT_OF_RANGE;
+                } else {
+                    memcpy(async->u.data, &req->payload[2], dlen);
+                    st = bq28z_df_write_start(ctx, addr, async->u.data, dlen);
+                }
+            }
+            break;
+        case BQ28Z_CMD_SET_PARAM:
+            if (req->len < 5u) {
+                st = BQ28Z_ERR_INVALID_ARG;
+            } else {
+                bq28z_df_param_id_t pid = (bq28z_df_param_id_t)req->payload[0];
+                int32_t sval = (int32_t)rd_u32_le(&req->payload[1]);
+                const bq28z_df_param_desc_t *desc = bq28z_profile_get_df_param(ctx->profile, pid);
+                if (!desc || desc->size == 0u) {
+                    st = BQ28Z_ERR_UNSUPPORTED;
+                } else if (desc->size == 1u) {
+                    if ((desc->is_signed && (sval < -128 || sval > 127)) ||
+                        (!desc->is_signed && (sval < 0 || sval > 255))) {
+                        st = BQ28Z_ERR_OUT_OF_RANGE;
+                    } else {
+                        async->u.data[0] = (uint8_t)(sval & 0xFF);
+                        st = bq28z_df_write_start(ctx, desc->addr, async->u.data, 1u);
+                    }
+                } else if (desc->size == 2u) {
+                    if ((desc->is_signed && (sval < -32768 || sval > 32767)) ||
+                        (!desc->is_signed && (sval < 0 || sval > 65535))) {
+                        st = BQ28Z_ERR_OUT_OF_RANGE;
+                    } else {
+                        uint16_t u16 = (uint16_t)sval;
+                        async->u.data[0] = (uint8_t)(u16 & 0xFFu);
+                        async->u.data[1] = (uint8_t)(u16 >> 8u);
+                        st = bq28z_df_write_start(ctx, desc->addr, async->u.data, 2u);
+                    }
+                } else if (desc->size == 4u) {
+                    uint32_t u32 = (uint32_t)sval;
+                    async->u.data[0] = (uint8_t)(u32 & 0xFFu);
+                    async->u.data[1] = (uint8_t)((u32 >> 8u) & 0xFFu);
+                    async->u.data[2] = (uint8_t)((u32 >> 16u) & 0xFFu);
+                    async->u.data[3] = (uint8_t)((u32 >> 24u) & 0xFFu);
+                    st = bq28z_df_write_start(ctx, desc->addr, async->u.data, 4u);
+                } else {
+                    st = BQ28Z_ERR_UNSUPPORTED;
+                }
+            }
+            break;
+#endif
+#if BQ28Z_ENABLE_ROM_DUMP
+        case BQ28Z_CMD_ROM_DUMP:
+            if (req->len < 7u) {
+                st = BQ28Z_ERR_INVALID_ARG;
+            } else {
+                bq28z_rom_region_t reg = (bq28z_rom_region_t)req->payload[0];
+                uint32_t off = rd_u32_le(&req->payload[1]);
+                uint16_t len = rd_u16_le(&req->payload[5]);
+                uint16_t max_dump = (max_pay > 7u) ? (uint16_t)(max_pay - 7u) : 0u;
+                const bq28z_rom_region_desc_t *rd = bq28z_profile_get_rom_region(ctx->profile, reg);
+                if (max_dump > 256u) { max_dump = 256u; }
+                if (!rd || len == 0u || len > max_dump) {
+                    st = BQ28Z_ERR_OUT_OF_RANGE;
+                } else {
+                    async->dump_region = (uint8_t)reg;
+                    async->dump_start_addr = rd->start_addr + off;
+                    async->data_len = 0u;
+                    st = bq28z_rom_dump_start(ctx, reg, off, len, async_dump_cb, async);
+                }
+            }
+            break;
+#endif
+#if BQ28Z_ENABLE_ROM_FLASH
+        case BQ28Z_CMD_ROM_FLASH_BEGIN:
+            if (req->len < 1u) {
+                st = BQ28Z_ERR_INVALID_ARG;
+            } else {
+                bool erase_df = (req->payload[0] & 0x01u) != 0u;
+                bool erase_if = (req->payload[0] & 0x02u) != 0u;
+                st = bq28z_rom_flash_begin_start(ctx, erase_df, erase_if);
+            }
+            break;
+        case BQ28Z_CMD_ROM_FLASH_DATA:
+            if (req->len < 6u) {
+                st = BQ28Z_ERR_INVALID_ARG;
+            } else {
+                bq28z_rom_region_t reg = (bq28z_rom_region_t)req->payload[0];
+                uint32_t addr = rd_u32_le(&req->payload[1]);
+                size_t dlen = (size_t)(req->len - 5u);
+                if (dlen > sizeof(async->u.data)) {
+                    st = BQ28Z_ERR_OUT_OF_RANGE;
+                } else {
+                    memcpy(async->u.data, &req->payload[5], dlen);
+                    st = bq28z_rom_flash_write_start(ctx, reg, addr, async->u.data, dlen);
+                }
+            }
+            break;
+        case BQ28Z_CMD_ROM_FLASH_END:
+            if (req->len < 1u) {
+                st = BQ28Z_ERR_INVALID_ARG;
+            } else {
+                st = bq28z_rom_flash_end_start(ctx, req->payload[0] != 0u);
+            }
+            break;
+#endif
+        default:
+            /* Immediate / fast commands finish synchronously without blocking delays */
+            *resp_len_out = bq28z_proto_dispatch_session(ctx, sess, req, resp_buf, resp_cap);
+            return BQ28Z_OK;
+    }
+
+    if (st == BQ28Z_IN_PROGRESS) {
+        async->active = 1u;
+        async->phase = 1u;
+        return BQ28Z_IN_PROGRESS;
+    }
+    *resp_len_out = encode_status_only(req->cmd, req->seq, st, resp_buf, resp_cap);
+    return BQ28Z_OK;
+}
+
+bq28z_status_t bq28z_proto_dispatch_poll(bq28z_ctx_t *ctx,
+                                         bq28z_proto_async_t *async,
+                                         uint8_t *resp_buf, size_t resp_cap,
+                                         size_t *resp_len_out) {
+    uint8_t pay[BQ28Z_PROTO_MAX_PAYLOAD];
+    uint16_t pay_len = 2u;
+    uint8_t resp_cmd;
+    bq28z_status_t st;
+
+    if (!bq28z_ctx_is_valid(ctx) || !async || !resp_buf || !resp_len_out ||
+        resp_cap < (BQ28Z_PROTO_HDR_LEN + 2u + BQ28Z_PROTO_CRC_LEN)) {
+        if (resp_len_out) { *resp_len_out = 0u; }
+        return BQ28Z_ERR_INVALID_ARG;
+    }
+    *resp_len_out = 0u;
+    if (async->active == 0u) {
+        return BQ28Z_OK;
+    }
+
+    if (bq28z_task_is_busy(ctx)) {
+        st = bq28z_task_step(ctx);
+        if (st == BQ28Z_IN_PROGRESS) {
+            return BQ28Z_IN_PROGRESS;
+        }
+    } else {
+        /* Main superloop bq28z_poll() already finished this async op */
+        st = ctx->last_status;
+    }
+
+    resp_cmd = (uint8_t)(async->req_cmd | BQ28Z_PROTO_RESP_MASK);
+
+#if BQ28Z_ENABLE_SECURITY
+    if (async->req_cmd == (uint8_t)BQ28Z_CMD_UNLOCK) {
+        if (async->phase == 1u) {
+            async->saved_status = (int16_t)st;
+#if BQ28Z_ENABLE_INFO
+            if (async->max_pay >= 3u) {
+                async->data_len = 0u;
+                if (bq28z_mac_read_start(ctx, 0x0054u, async->u.data, 4u,
+                                         &async->data_len) == BQ28Z_IN_PROGRESS) {
+                    async->phase = 2u;
+                    return BQ28Z_IN_PROGRESS;
+                }
+            }
+#endif
+            wr_i16_le(&pay[0], async->saved_status);
+            if (async->max_pay >= 3u &&
+                (resp_cap - BQ28Z_PROTO_HDR_LEN - BQ28Z_PROTO_CRC_LEN) >= 3u) {
+                pay[2] = (uint8_t)BQ28Z_SEC_RESERVED;
+                pay_len = 3u;
+            }
+            async->active = 0u;
+            async->phase = 0u;
+            *resp_len_out = bq28z_proto_encode(resp_cmd, async->req_seq,
+                                               pay, pay_len, resp_buf, resp_cap);
+            return BQ28Z_OK;
+        }
+        /* phase == 2u: finished reading OperationStatus */
+        {
+            bq28z_sec_state_t sec = BQ28Z_SEC_RESERVED;
+            if (st == BQ28Z_OK && async->data_len >= 2u) {
+                uint32_t raw = (uint32_t)async->u.data[0] | ((uint32_t)async->u.data[1] << 8u);
+                if (async->data_len >= 4u) {
+                    raw |= ((uint32_t)async->u.data[2] << 16u) |
+                           ((uint32_t)async->u.data[3] << 24u);
+                }
+                sec = (bq28z_sec_state_t)((raw >> ctx->profile->op_status_sec_shift) & 0x03u);
+            }
+            wr_i16_le(&pay[0], async->saved_status);
+            if (async->max_pay >= 3u &&
+                (resp_cap - BQ28Z_PROTO_HDR_LEN - BQ28Z_PROTO_CRC_LEN) >= 3u) {
+                pay[2] = (uint8_t)sec;
+                pay_len = 3u;
+            }
+            async->active = 0u;
+            async->phase = 0u;
+            *resp_len_out = bq28z_proto_encode(resp_cmd, async->req_seq,
+                                               pay, pay_len, resp_buf, resp_cap);
+            return BQ28Z_OK;
+        }
+    }
+#endif
+
+    if (st == BQ28Z_OK) {
+        switch ((bq28z_proto_cmd_t)async->req_cmd) {
+#if BQ28Z_ENABLE_INFO
+            case BQ28Z_CMD_GET_INFO:
+                if (async->max_pay >= 48u) {
+                    pack_std_info_payload(&pay[2], &async->u.std_info);
+                    pay_len = 48u;
+                } else {
+                    st = BQ28Z_ERR_OUT_OF_RANGE;
+                }
+                break;
+#endif
+#if BQ28Z_ENABLE_DF_READ
+            case BQ28Z_CMD_READ_DF:
+                if (async->expected_len <= (uint16_t)(async->max_pay - 2u)) {
+                    memcpy(&pay[2], async->u.data, async->expected_len);
+                    pay_len = (uint16_t)(2u + async->expected_len);
+                } else {
+                    st = BQ28Z_ERR_OUT_OF_RANGE;
+                }
+                break;
+#endif
+#if BQ28Z_ENABLE_ROM_DUMP
+            case BQ28Z_CMD_ROM_DUMP:
+                if (async->max_pay >= 7u &&
+                    async->data_len <= (size_t)(async->max_pay - 7u)) {
+                    pay[2] = async->dump_region;
+                    wr_u32_le(&pay[3], async->dump_start_addr);
+                    if (async->data_len > 0u) {
+                        memcpy(&pay[7], async->u.data, async->data_len);
+                    }
+                    pay_len = (uint16_t)(7u + async->data_len);
+                } else {
+                    st = BQ28Z_ERR_OUT_OF_RANGE;
+                }
+                break;
+#endif
+            default:
+                break;
+        }
+    }
+
+    {
+        size_t avail_pay = resp_cap - BQ28Z_PROTO_HDR_LEN - BQ28Z_PROTO_CRC_LEN;
+        if ((size_t)pay_len > avail_pay) {
+            if (st == BQ28Z_OK) { st = BQ28Z_ERR_OUT_OF_RANGE; }
+            pay_len = 2u;
+        }
+    }
+    async->active = 0u;
+    async->phase = 0u;
+    wr_i16_le(&pay[0], (int16_t)st);
+    *resp_len_out = bq28z_proto_encode(resp_cmd, async->req_seq,
+                                       pay, pay_len, resp_buf, resp_cap);
+    return BQ28Z_OK;
+}
+
 size_t bq28z_proto_dispatch(bq28z_ctx_t *ctx, const bq28z_proto_frame_t *req,
                             uint8_t *resp_buf, size_t resp_cap) {
     return bq28z_proto_dispatch_session(ctx, NULL, req, resp_buf, resp_cap);

@@ -3,16 +3,16 @@
 
 #include <stdint.h>
 
-/* I2C peripheral clock (Hz) and RM0444 Table 174 timing for 100 kHz Standard Mode
- * PRESC=0xB, SCLDEL=0x4, SDADEL=0x2, SCLH=0x0F, SCLL=0x13 @ 48 MHz */
+/* I2C peripheral kernel clock (Hz) and RM0444 Table 226 timing for 100 kHz Standard Mode:
+ * PRESC=0x3, SCLDEL=0x4, SDADEL=0x2, SCLH=0x0F, SCLL=0x13 @ 16 MHz HSI16 */
 #ifndef STM32G0_I2C_CLK_HZ
-#define STM32G0_I2C_CLK_HZ               48000000u
+#define STM32G0_I2C_CLK_HZ               16000000u /* HSI16 kernel clock */
 #endif
-#ifndef STM32G0_I2C_TIMING_48MHZ_100KHZ
-#define STM32G0_I2C_TIMING_48MHZ_100KHZ  0xB0420F13u
+#ifndef STM32G0_I2C_TIMING_100KHZ
+#define STM32G0_I2C_TIMING_100KHZ        0x30420F13u
 #endif
 
-/* Hardware I2C_TIMEOUTR caps at 174.76 ms @ 48 MHz (TIMEOUTA=0xFFF);
+/* Hardware I2C_TIMEOUTR caps at 524.28 ms @ 16 MHz HSI16 (TIMEOUTA=0xFFF);
  * software HAL_GetTick() watchdog enforces >= 500 ms total transaction timeout. */
 #ifndef STM32G0_I2C_HW_TIMEOUT_MS
 #define STM32G0_I2C_HW_TIMEOUT_MS        170u
@@ -57,11 +57,12 @@
 #ifndef STM32G0_I2C_GPIO_AF
 #define STM32G0_I2C_GPIO_AF              GPIO_AF6_I2C2
 #endif
+/* Default I2C2 DMA to DMA1_Channel6/7 so DMA1_Ch1..5 remain free for USB-PD (UCPD) */
 #ifndef STM32G0_I2C_TX_DMA_CH
-#define STM32G0_I2C_TX_DMA_CH            DMA1_Channel4
+#define STM32G0_I2C_TX_DMA_CH            DMA1_Channel6
 #endif
 #ifndef STM32G0_I2C_RX_DMA_CH
-#define STM32G0_I2C_RX_DMA_CH            DMA1_Channel5
+#define STM32G0_I2C_RX_DMA_CH            DMA1_Channel7
 #endif
 #ifndef STM32G0_I2C_TX_DMA_REQ
 #define STM32G0_I2C_TX_DMA_REQ           DMA_REQUEST_I2C2_TX
@@ -80,6 +81,16 @@
 #endif
 #ifndef STM32G0_I2C_DMA_IRQ_HANDLER
 #define STM32G0_I2C_DMA_IRQ_HANDLER      DMA1_Ch4_7_DMA2_Ch1_5_DMAMUX1_OVR_IRQHandler
+#endif
+/* Default I2C2 kernel clock source: HSI16 (16 MHz), decoupled from SYSCLK/PCLK1 */
+#ifndef STM32G0_I2C_PERIPH_CLK_SEL
+#define STM32G0_I2C_PERIPH_CLK_SEL       RCC_PERIPHCLK_I2C2
+#endif
+#ifndef STM32G0_I2C_CLK_SOURCE
+#define STM32G0_I2C_CLK_SOURCE           RCC_I2C2CLKSOURCE_HSI
+#endif
+#ifndef STM32G0_I2C_CLK_SOURCE_FIELD
+#define STM32G0_I2C_CLK_SOURCE_FIELD     I2c2ClockSelection
 #endif
 #ifndef STM32G0_I2C_CLK_ENABLE
 #define STM32G0_I2C_CLK_ENABLE()         __HAL_RCC_I2C2_CLK_ENABLE()

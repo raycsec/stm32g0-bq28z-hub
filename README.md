@@ -116,7 +116,7 @@ bq28z-core = { path = "../stm32g0-bq28z-hub/client/crates/bq28z-core" }
 - `examples/c_minimal_readonly/main.c`: `SEALED` telemetry with all optional flags disabled.
 - `examples/c_unlock_df_edit/main.c`: Non-blocking two-stage unlock, Data Flash read/write/verify, and `Seal`.
 - `examples/c_stm32g0b1_usb_hub/main.c`: STM32G0B1 USB CDC hub binding `libbq28z` + `libbq28z_proto` + handshake arena + `power_is_safe()`.
-- `examples/c_stm32g0b1_firmware/main.c`: Complete STM32G0B1 firmware reference entry (built with `-DBQ28Z_BUILD_STM32G0_APP=ON`).
+- `examples/c_stm32g0b1_firmware/` (`main.c`, `usbd_cdc_if_hooks.c/.h`, `README.md` — real STM32CubeMX + ST USB Device CDC middleware template with non-blocking async dispatch, `DMA1_Channel6/7`, HSI16 I2C2 clock, and USB-PD co-operative `wait_yield`): Complete STM32G0B1 firmware reference entry (built with `-DBQ28Z_BUILD_STM32G0_APP=ON`).
 - `examples/rust_sdk_usage/src/main.rs`: `bq28z-core` handshake, telemetry, unlock, `dump_srec`, and `flash_srec`.
 
 ### Non-Blocking `bq28z_poll()` Loop
@@ -154,8 +154,8 @@ bq28z-cli srec-to-fs --profile bq28z610_v0_17 -i firmware.srec -o firmware.bq.fs
 
 | Signal | STM32G0B1 Pin | Hardware Requirement |
 |---|---|---|
-| `SCL` | `PB10` (`I2C2`) / `PB6` (`I2C1`) | 4.7 kOhm pull-up to 3.3 V; 100 kHz (`I2C_TIMINGR = 0xB0420F13` @ 48 MHz) |
-| `SDA` | `PB11` (`I2C2`) / `PB7` (`I2C1`) | 4.7 kOhm pull-up to 3.3 V; `I2C_NOSTRETCH_DISABLE`, HW `TIMEOUTR <= 174.8 ms` (default 170 ms) + `>= 500 ms` SW watchdog |
+| `SCL` | `PB10` (`I2C2`) / `PB6` (`I2C1`) | 4.7 kOhm pull-up to 3.3 V; 100 kHz (`I2C_TIMINGR = 0x30420F13` @ 16 MHz HSI16) |
+| `SDA` | `PB11` (`I2C2`) / `PB7` (`I2C1`) | 4.7 kOhm pull-up to 3.3 V; `I2C_NOSTRETCH_DISABLE`, HW `TIMEOUTR <= 524.3 ms` (default 170 ms) + `>= 500 ms` SW watchdog |
 | `GND` | `VSS` | Common ground with battery `P-` / `PACK-` |
 | `PRES` | `PB0` (`OUTPUT_OD`) | 1 kOhm series resistor to pack wake pin (`bq28z610` itself has no PRES pin); release Hi-Z during flash |
 | `PWR_GOOD` | `PB1` (Input) | Active-high rail monitor gating DF/ROM writes |
@@ -163,7 +163,7 @@ bq28z-cli srec-to-fs --profile bq28z610_v0_17 -i firmware.srec -o firmware.bq.fs
 
 Precautions:
 1. Do not connect programmer or MCU `3.3 V`/`5 V` pins to battery `P+`/`PACK+`. Connect only `GND`, `SDA`, `SCL`, and optional `PRES` (via 1 kOhm).
-2. Keep `I2C_NOSTRETCH_DISABLE`, hardware `TIMEOUTR <= 174.8 ms` (default 170 ms), and `>= 500 ms` software watchdog. Call `bq28z_bus_recover()` (9 open-drain SCL pulses + STOP) if SDA locks low.
+2. Keep `I2C_NOSTRETCH_DISABLE`, hardware `TIMEOUTR <= 524.3 ms` (default 170 ms), and `>= 500 ms` software watchdog. Call `bq28z_bus_recover()` (9 open-drain SCL pulses + STOP) if SDA locks low.
 3. `bq28z_rom_flash_write()` holds back IFIB `0x0000..0x0001` as `0xFF 0xFF` until `bq28z_rom_flash_end()` writes `0x5AAF`. If power drops prior to commit, the gauge stays at ROM address `0x0B` for recovery via `bq28z_rom_recover()` or re-flashing.
 4. Pass Unseal and Full Access keys at runtime only; do not commit OEM keys or vendor files.
 

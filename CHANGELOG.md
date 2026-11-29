@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.2.2] - 2026-11-29
+
+### Added
+- Non-blocking async protocol dispatch (`bq28z_proto_dispatch_start()` / `bq28z_proto_dispatch_poll()`) so long-running `GET_INFO`, unlock, Data Flash and ROM commands no longer stall the USB CDC superloop; all state is caller-owned in `bq28z_proto_async_t`.
+- Drop-in STM32CubeMX USB CDC bridge `examples/c_stm32g0b1_firmware/usbd_cdc_if_hooks.c/.h`, enabled with `-DBQ28Z_BUILD_STM32G0_APP=ON -DBQ28Z_PROVIDE_USBD_CDC_HOOKS=ON`; `app_usb_cdc_reset_callback()` clears pending TX on USB reset or deinit.
+- Co-operative I2C DMA yield hook `bq28z_hw_i2c_set_yield()` plus the `app_pd_service_poll()` weak hook in the firmware example, keeping USB-PD (UCPD) servicing responsive during gauge transactions.
+
+### Changed
+- ROM entry (`bq28z_rom_dump_start()` / `bq28z_rom_flash_begin_start()`) is split into `rom_enter_async_begin()` / `rom_enter_async_step()`, removing the last blocking wait from the FSM (internal steps `0x80` / `0x81`).
+- STM32G0B1 I2C2 kernel clock defaults to HSI16 (16 MHz): `I2C_TIMINGR = 0x30420F13`, `TIMEOUTR` cap raised to 524.3 ms, MSP programs `RCC_I2C2CLKSOURCE_HSI`.
+- Default I2C2 DMA moved to `DMA1_Channel6` / `DMA1_Channel7` with the shared `DMA1_Ch4_7_...` IRQ so channels 1-5 stay available for UCPD.
+- `tx_pending_len` is now `volatile`, and the USB reset versus `tx_in_flight` race is handled explicitly in `usb_cdc_service_poll()`.
+
+### Fixed
+- Restored the v0.2.1 CHANGELOG entries that were missing from this source snapshot.
+- Regenerated `client/Cargo.lock` and `examples/rust_sdk_usage/Cargo.lock`; `cargo fmt --all --check`, `clippy -D warnings` and the workspace tests are clean.
+
+## [0.2.1] - 2026-11-29
+
+### Fixed
+- Hardened public entry points: `bq28z_df_read_start` / `bq28z_df_write_start` / `bq28z_rom_dump_start` now reject an uninitialised context through `bq28z_ctx_is_valid()`, and `bq28z_init()` additionally validates `normal_addr7`, `rom_addr7` and a 5-bit-safe `op_status_sec_shift`.
+- `cargo fmt` clean across the workspace and both `Cargo.lock` files committed for reproducible builds; `repository` metadata wired into `bq28z-core`, `bq28z-cli` and the Rust SDK example.
+
+
 ## [0.2.0] - 2026-11-29
 
 ### Added
@@ -14,8 +38,6 @@
 - Hoisted `mock_bq28z610` with exported `PUBLIC` include directory to root `CMakeLists.txt` for `BQ28Z_BUILD_TESTS=OFF` example builds.
 - Enabled binary stdio (`_setmode(_O_BINARY)`) on Windows in `tests/c/host_sim.c` to prevent `0x1A` EOF truncation.
 - Resolved Rust `clippy -D warnings` lints (`is_multiple_of`, redundant `& 0xFF`, `std::io::Error::other`) and added `libudev-dev` to CI.
-- Hardened public entry points: `bq28z_df_read_start` / `bq28z_df_write_start` / `bq28z_rom_dump_start` now reject an uninitialised context through `bq28z_ctx_is_valid()`, and `bq28z_init()` additionally validates `normal_addr7`, `rom_addr7` and a 5-bit-safe `op_status_sec_shift`.
-- `cargo fmt` clean across the workspace and both `Cargo.lock` files committed for reproducible builds; `repository` metadata wired into `bq28z-core`, `bq28z-cli` and the Rust SDK example.
 
 ## [0.1.0] - 2026-11-29
 
