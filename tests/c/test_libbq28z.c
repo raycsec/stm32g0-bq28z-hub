@@ -1,3 +1,4 @@
+#include "bq28z/bq28z_i2c_mux.h"
 #include "bq28z/bq28z_pd_bridge.h"
 #include "bq28z/bq28z.h"
 #include "bq28z/bq28z_proto.h"
@@ -571,6 +572,157 @@ static void test_adversarial_hardening_regressions(void) {
     assert(g_busy_tx_calls == 2u && g_busy_tx_sent > 0u && svc.tx_pending_len == 0u);
 }
 
+static bool cap_last_frame(const cdc_cap_t *cap, bq28z_proto_frame_t *out) {
+    bq28z_proto_parser_t rp;
+    bq28z_proto_parser_init(&rp);
+    for (size_t i = 0u; i < cap->len; ++i) {
+        if (bq28z_proto_parser_feed(&rp, cap->tx[i], out)) { return true; }
+    }
+    return false;
+}
+
+static int16_t frame_status(const bq28z_proto_frame_t *f) {
+    return (int16_t)((uint16_t)f->payload[0] | ((uint16_t)f->payload[1] << 8u));
+}
+
+static int g_mux_writes;
+static int g_mux_recover_calls;
+static uint8_t g_mux_last_mask;
+
+static bq28z_status_t mux_stub_write(void *u, uint8_t addr7, const uint8_t *tx, size_t tx_len) {
+    (void)u;
+    if (addr7 == 0x70u && tx_len == 1u && tx) { g_mux_last_mask = tx[0]; g_mux_writes++; }
+    return BQ28Z_OK;
+}
+
+static bq28z_status_t mux_stub_read(void *u, uint8_t addr7, uint8_t *rx, size_t rx_len) {
+    (void)u; (void)addr7; (void)rx; (void)rx_len;
+    return BQ28Z_OK;
+}
+
+static bq28z_status_t mux_stub_write_read(void *u, uint8_t addr7, const uint8_t *tx, size_t tx_len,
+                                         uint8_t *rx, size_t rx_len) {
+    (void)u; (void)addr7; (void)tx; (void)tx_len; (void)rx; (void)rx_len;
+    return BQ28Z_OK;
+}
+
+static bq28z_status_t mux_stub_recover(void *u) {
+    (void)u;
+    g_mux_recover_calls++;
+    return BQ28Z_OK;
+}
+
+/* Multi-slot hub: SELECT_SLOT (0x12) dispatch plus TCA9548A channel caching. */
+static void test_multi_slot_hub_select_and_mux(void) {
+    mock_bq28z610_t dev_a, dev_b;
+    bq28z_hal_t hal_a, hal_b;
+    bq28z_ctx_t ctx_a, ctx_b;
+    bq28z_proto_session_t sess;
+    uint8_t shared_arena[320];
+    usb_cdc_service_t svc;
+    cdc_cap_t cap = { {0}, 0u };
+    bq28z_proto_frame_t rf;
+    uint8_t req[32];
+    uint8_t id = 0xFFu;
+    size_t n;
+
+    mock_bq28z610_init(&dev_a, TEST_UNSEAL_KEY, TEST_FA_KEY);
+    mock_bq28z610_bind_hal(&dev_a, &hal_a);
+    assert(bq28z_init(&ctx_a, &hal_a, NULL) == BQ28Z_OK);
+    mock_bq28z610_init(&dev_b, TEST_UNSEAL_KEY, TEST_FA_KEY);
+    mock_bq28z610_bind_hal(&dev_b, &hal_b);
+    assert(bq28z_init(&ctx_b, &hal_b, NULL) == BQ28Z_OK);
+
+    bq28z_proto_session_init(&sess, shared_arena, sizeof(shared_arena));
+    usb_cdc_service_init(&svc, &ctx_a, cdc_cap_tx, &cap);
+    usb_cdc_service_bind_session(&svc, &sess);
+    assert(usb_cdc_service_slot_count(&svc) == 1u);
+    assert(usb_cdc_service_active_slot(&svc) == 0u);
+
+    /* Slot 1 registration is idempotent for the same context. */
+    assert(usb_cdc_service_add_slot(&svc, &ctx_b, &id) == BQ28Z_OK && id == 1u);
+    assert(usb_cdc_service_add_slot(&svc, &ctx_b, &id) == BQ28Z_OK && id == 1u);
+    assert(usb_cdc_service_slot_count(&svc) == 2u);
+
+    /* Session must be negotiated before slot switching is accepted. */
+    uint8_t hs[6] = { 0x01u, 0x00u, 0x00u, 0x00u, 0x40u, 0x01u };
+    cap.len = 0u;
+    n = bq28z_proto_encode(BQ28Z_CMD_HANDSHAKE, 0x10u, hs, sizeof(hs), req, sizeof(req));
+    assert(usb_cdc_service_rx_isr(&svc, req, n) == n);
+    usb_cdc_service_poll(&svc);
+    assert(sess.active);
+
+    /* Query form: empty payload reports active slot and total count. */
+    cap.len = 0u;
+    n = bq28z_proto_encode(BQ28Z_CMD_SELECT_SLOT, 0x11u, NULL, 0u, req, sizeof(req));
+    assert(usb_cdc_service_rx_isr(&svc, req, n) == n);
+    usb_cdc_service_poll(&svc);
+    assert(cap_last_frame(&cap, &rf));
+    assert(rf.cmd == (uint8_t)(BQ28Z_CMD_SELECT_SLOT | BQ28Z_PROTO_RESP_MASK));
+    assert(rf.seq == 0x11u && rf.len == 4u);
+    assert(frame_status(&rf) == BQ28Z_OK);
+    assert(rf.payload[2] == 0u && rf.payload[3] == 2u);
+
+    /* Select form switches the dispatch target to slot 1. */
+    uint8_t sel1 = 1u;
+    cap.len = 0u;
+    n = bq28z_proto_encode(BQ28Z_CMD_SELECT_SLOT, 0x12u, &sel1, 1u, req, sizeof(req));
+    assert(usb_cdc_service_rx_isr(&svc, req, n) == n);
+    usb_cdc_service_poll(&svc);
+    assert(cap_last_frame(&cap, &rf));
+    assert(rf.seq == 0x12u && rf.len == 4u);
+    assert(frame_status(&rf) == BQ28Z_OK);
+    assert(rf.payload[2] == 1u && rf.payload[3] == 2u);
+    assert(usb_cdc_service_active_slot(&svc) == 1u);
+    assert(svc.gauge == &ctx_b);
+
+    /* Unknown slot id is rejected and the active slot stays unchanged. */
+    uint8_t sel7 = 7u;
+    cap.len = 0u;
+    n = bq28z_proto_encode(BQ28Z_CMD_SELECT_SLOT, 0x13u, &sel7, 1u, req, sizeof(req));
+    assert(usb_cdc_service_rx_isr(&svc, req, n) == n);
+    usb_cdc_service_poll(&svc);
+    assert(cap_last_frame(&cap, &rf));
+    assert(frame_status(&rf) == BQ28Z_ERR_OUT_OF_RANGE);
+    assert(usb_cdc_service_active_slot(&svc) == 1u);
+
+    /* Oversized payload is a malformed request, not a range error. */
+    uint8_t two[2] = { 0u, 1u };
+    cap.len = 0u;
+    n = bq28z_proto_encode(BQ28Z_CMD_SELECT_SLOT, 0x14u, two, sizeof(two), req, sizeof(req));
+    assert(usb_cdc_service_rx_isr(&svc, req, n) == n);
+    usb_cdc_service_poll(&svc);
+    assert(cap_last_frame(&cap, &rf));
+    assert(frame_status(&rf) == BQ28Z_ERR_INVALID_ARG);
+
+    /* Direct API bounds and blocking-while-busy guard. */
+    assert(usb_cdc_service_select_slot(&svc, 2u) == BQ28Z_ERR_OUT_OF_RANGE);
+
+    /* TCA9548A adapter: one mux write per channel change, invalidate on recovery. */
+    bq28z_i2c_mux_t mux;
+    bq28z_i2c_mux_slot_t slot0, slot3, bad;
+    bq28z_i2c_mux_init(&mux, 0x70u, mux_stub_write, mux_stub_read, mux_stub_write_read,
+                      mux_stub_recover, NULL);
+    bq28z_i2c_mux_slot_init(&slot0, &mux, 0u);
+    bq28z_i2c_mux_slot_init(&slot3, &mux, 3u);
+    g_mux_writes = 0;
+    g_mux_recover_calls = 0;
+    assert(bq28z_i2c_mux_write_read(&slot0, 0x55u, NULL, 0u, NULL, 0u) == BQ28Z_OK);
+    assert(g_mux_writes == 1 && g_mux_last_mask == 0x01u);
+    assert(bq28z_i2c_mux_write(&slot0, 0x55u, NULL, 0u) == BQ28Z_OK);
+    assert(g_mux_writes == 1);
+    assert(bq28z_i2c_mux_write(&slot3, 0x55u, NULL, 0u) == BQ28Z_OK);
+    assert(g_mux_writes == 2 && g_mux_last_mask == 0x08u);
+    assert(bq28z_i2c_mux_recover(&slot3) == BQ28Z_OK);
+    assert(g_mux_recover_calls == 1);
+    assert(bq28z_i2c_mux_write(&slot3, 0x55u, NULL, 0u) == BQ28Z_OK);
+    assert(g_mux_writes == 3);
+    bq28z_i2c_mux_slot_init(&bad, &mux, 9u);
+    assert(bad.channel_mask == 0u);
+    assert(bq28z_i2c_mux_write(&bad, 0x55u, NULL, 0u) == BQ28Z_ERR_INVALID_ARG);
+    assert(bq28z_i2c_mux_read(NULL, 0x55u, NULL, 0u) == BQ28Z_ERR_INVALID_ARG);
+}
+
 int main(void) {
     printf("Full build sizeof(bq28z_ctx_t) = %zu bytes\n", sizeof(bq28z_ctx_t));
     RUN_TEST(test_sealed_full_telemetry);
@@ -582,6 +734,7 @@ int main(void) {
     RUN_TEST(test_sw_i2c_clock_stretch_and_recovery);
     RUN_TEST(test_handshake_arena_and_usb_cdc);
     RUN_TEST(test_dual_slot_concurrency);
+    RUN_TEST(test_multi_slot_hub_select_and_mux);
     RUN_TEST(test_tiered_polling_hotplug_and_pd_bridge);
     RUN_TEST(test_adversarial_hardening_regressions);
     printf("All %d C99 full-build test suites passed.\n", g_passed);

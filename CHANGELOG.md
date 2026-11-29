@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.4] - 2026-11-29
+
+### Added
+- `test_multi_slot_hub_select_and_mux` covering `SELECT_SLOT` (`0x12`) query/select/reject paths, `usb_cdc_service_add_slot()` idempotency, slot count reporting, and TCA9548A channel caching with recovery invalidation. C99 suites now run 12 (was 11).
+
 ## [0.2.3] - 2026-11-29
 
 ### Added
